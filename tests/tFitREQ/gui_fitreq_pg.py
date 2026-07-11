@@ -18,9 +18,8 @@ Usage:
   python3 gui_fitreq_pg.py --data-dir /path/to/wb97m-split/
   python3 gui_fitreq_pg.py --show 0                 # headless (auto-close after 3s)
 """
-import sys, os, argparse, time, re
+import sys, os, argparse
 import numpy as np
-from scipy.interpolate import griddata
 
 os.environ['PYQTGRAPH_QT_LIB'] = 'PyQt5'
 
@@ -34,283 +33,12 @@ from PyQt5.QtGui import QKeySequence
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 from pyBall import FitREQ as fit
 
-ev2kcal = 23.060548
-
-# ─── XYZ grid parsing (adapted from split_scan_imshow_new.py) ───
-
-def parse_headers_ra(fname):
-    """Parse comment headers to extract Etot, x0 (distance), and angle (z or y)."""
-    Eh, Rh, Ah = [], [], []
-    reE = re.compile(r"(?:#\s*E\s*=\s*|\bEtot\s+)([+-]?(?:\d*\.\d+|\d+)(?:[Ee][+-]?\d+)?)")
-    reR = re.compile(r"\bx0\s+([+-]?(?:\d*\.\d+|\d+)(?:[Ee][+-]?\d+)?)")
-    reA = re.compile(r"\b[zy]\s+([+-]?(?:\d*\.\d+|\d+)(?:[Ee][+-]?\d+)?)")
-    with open(fname, 'r') as f:
-        for ln in f:
-            s = ln.lstrip()
-            if not s.startswith('#'): continue
-            mE, mR, mA = reE.search(s), reR.search(s), reA.search(s)
-            Eh.append(float(mE.group(1)) if mE else np.nan)
-            Rh.append(float(mR.group(1)) if mR else np.nan)
-            Ah.append(float(mA.group(1)) if mA else np.nan)
-    return np.array(Eh, dtype=float), np.array(Rh, dtype=float), np.array(Ah, dtype=float)
-
-def detect_rows_by_r(r, tol=None):
-    """Find indices where a new angular scanline starts (r resets)."""
-    dr = np.diff(r)
-    pos = dr[dr > 0]
-    step = np.median(pos) if len(pos) > 0 else (np.median(np.abs(dr)) if len(dr) > 0 else 1.0)
-    if tol is None: tol = 0.5 * step
-    brk = np.where(dr < -tol)[0] + 1
-    splits = np.concatenate(([0], brk, [len(r)]))
-    return [(int(splits[i]), int(splits[i+1])) for i in range(len(splits)-1)], step
-
-def reshape_to_grid(vals, r, a, rows):
-    """Pad rows to rectangular grid. Returns V[ny,nx], A[ny], rv[nx]."""
-    ny, nx = len(rows), max(e - s for s, e in rows)
-    V = np.full((ny, nx), np.nan)
-    A = np.full((ny,), np.nan)
-    rv = np.full((nx,), np.nan)
-    for iy, (s, e) in enumerate(rows):
-        n = e - s
-        V[iy, :n] = vals[s:e]
-        try:
-            if n > 0: A[iy] = a[s + int(np.nanargmax(r[s:e]))]
-        except Exception: pass
-        if iy == 0: rv[:n] = r[s:e]
-        # If first row was shorter than nx, fill rv from the first full-length row
-        if n == nx and not np.all(np.isfinite(rv)):
-            rv[:n] = r[s:e]
-    return V, A, rv
-
-def parse_xyz_to_grid(fname):
-    """Parse XYZ scan file → (V[ny,nx], angles[ny], distances[nx], seq, Es_raw).
-    V shape is [n_angles, n_distances] — row=angle, col=distance.
-    This maps directly to pyqtgraph ImageItem (row=y-axis, col=x-axis),
-    so NO transpose is needed when calling setImage().
-    Axis labels: bottom=x=distance, left=y=angle.
-    V is shifted so asymptote ≈ 0. seq maps frame index → (irow, icol) in grid."""
-    Eh, Rh, Ah = parse_headers_ra(fname)
-    if Eh.size == 0:
-        print(f"ERROR: no energy headers found in {fname}")
-        return None, None, None, None, None
-    Es = Eh.copy()
-    r = np.where(np.isfinite(Rh), Rh, 0.0)
-    a = np.where(np.isfinite(Ah), Ah, 0.0)
-    rows, step = detect_rows_by_r(r)
-    V, A, rv = reshape_to_grid(Es, r, a, rows)
-    # Sort rows by angle — two perpendicular angular scans may share a central point,
-    # causing unsorted order. Sort to ensure monotonic angle progression.
-    order = np.argsort(A)
-    V = V[order, :]
-    A = A[order]
-    # Build seq in original frame order, mapping each frame to its sorted row position.
-    # Frames in XYZ are ordered by original row; Es from getEs() follows same order.
-    inv_order = np.empty_like(order)
-    inv_order[order] = np.arange(len(order))
-    seq = []
-    for iy_old, (s, e) in enumerate(rows):
-        iy_new = inv_order[iy_old]
-        for ix in range(e - s):
-            seq.append((iy_new, ix))
-    # Shift: subtract min energy at largest distance
-    last = V[:, -1]
-    finite = np.isfinite(last)
-    ref = np.nanmin(last[finite]) if np.any(finite) else 0.0
-    Vshifted = V - ref
-    return Vshifted, A, rv, seq, Es
-
-# ─── Energy grid helpers ───
-
-def shift_grid(G):
-    G = G.copy()
-    G[np.abs(G) > 1e10] = np.nan
-    # G[angle, distance] — use last column (largest distance, ~0 interaction) as reference
-    last = G[:, -1] if G.ndim == 2 and G.shape[1] > 0 else np.array([0.0])
-    finite = np.isfinite(last)
-    ref = np.nanmin(last[finite]) if np.any(finite) else 0.0
-    return G - ref, ref
-
-def polar_to_cartesian(G, angles_deg, distances, xlim=(0, 6), ylim=(-4, 4), dx=0.1, method='linear'):
-    """Interpolate polar grid G[angle, distance] to cartesian grid [x, y].
-    dx = step size in Å for both axes. method: 'linear' or 'nearest'.
-    Returns G_cart[ny, nx], x_axis, y_axis."""
-    x_axis = np.arange(xlim[0], xlim[1] + dx, dx)
-    y_axis = np.arange(ylim[0], ylim[1] + dx, dx)
-    nx = len(x_axis); ny = len(y_axis)
-    Xg, Yg = np.meshgrid(x_axis, y_axis)
-    # Build scattered points from polar grid
-    pts = []
-    vals = []
-    for ia, ang in enumerate(angles_deg):
-        if not np.isfinite(ang): continue
-        theta = np.radians(ang)
-        for ir, r in enumerate(distances):
-            if not np.isfinite(r): continue
-            v = G[ia, ir]
-            if not np.isfinite(v): continue
-            pts.append([r * np.cos(theta), r * np.sin(theta)])
-            vals.append(v)
-    pts = np.array(pts)
-    vals = np.array(vals)
-    G_cart = griddata(pts, vals, (Xg, Yg), method=method)
-    return G_cart, x_axis, y_axis
-
-def parse_first_fragment(xyz_path, tmp_path='/tmp/_fitreq_sample0.xyz'):
-    """Export sample 0 from C++ and parse first-fragment atoms + epairs.
-    Returns list of (name, x, y, z, is_epair) for atoms in fragment 0 (indices < n0)."""
-    import tempfile
-    fit.exportSampleToXYZ(0, tmp_path)
-    atoms = []
-    with open(tmp_path) as f:
-        lines = f.readlines()
-    i = 0
-    natoms = int(lines[i].strip()); i += 1
-    header = lines[i].strip(); i += 1
-    m = re.search(r'n0\s+(\d+)', header)
-    n0 = int(m.group(1)) if m else natoms
-    for j in range(natoms):
-        parts = lines[i + j].split()
-        name = parts[0]
-        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-        is_epair = len(parts) > 5  # host index appended for epairs
-        if j < n0:
-            atoms.append((name, x, y, z, is_epair))
-    return atoms
-
-def extract_min_curves(angles, distances, G):
-    """For each angle row in G[angles, distances], find (rmin, emin)."""
-    nA = len(angles)
-    rmin = np.full(nA, np.nan)
-    emin = np.full(nA, np.nan)
-    for j in range(nA):
-        row = G[j, :] if G.shape[0] > j else np.array([])
-        if row.size > 0 and np.any(np.isfinite(row)):
-            idx = int(np.nanargmin(row))
-            emin[j] = row[idx]
-            rmin[j] = distances[idx] if idx < len(distances) else np.nan
-    return rmin, emin
-
-# ─── DOF file parsing (from gui_fitreq.py) ───
-
-def parse_dof_file(fname):
-    dofs = []
-    with open(fname, 'r') as f:
-        for line in f:
-            if line.strip().startswith('#') or not line.strip(): continue
-            parts = line.split()
-            if len(parts) >= 10:
-                dofs.append({
-                    'typename': parts[0], 'comp': int(parts[1]),
-                    'Min': float(parts[2]), 'Max': float(parts[3]),
-                    'xlo': float(parts[4]), 'xhi': float(parts[5]),
-                    'Klo': float(parts[6]), 'Khi': float(parts[7]),
-                    'K0': float(parts[8]), 'xstart': float(parts[9]),
-                    'invMass': float(parts[10]) if len(parts) > 10 else 1.0
-                })
-    return dofs
-
-def write_dof_file(fname, dofs):
-    with open(fname, 'w') as f:
-        f.write("# typename comp Min Max xlo xhi Klo Khi K0 xstart invMass\n")
-        for d in dofs:
-            f.write(f"{d['typename']} {d['comp']} {d['Min']} {d['Max']} {d['xlo']} {d['xhi']} {d['Klo']} {d['Khi']} {d['K0']} {d['xstart']} {d['invMass']}\n")
-
-# ─── Sub-system discovery ───
-
-def scan_data_dir(data_dir):
-    """Scan directory for XYZ files and extract donor/acceptor pairs.
-    Filenames like 'H2O-A1_H2O-D1-y.xyz' → donor=H2O-D1, acceptor=H2O-A1, direction=y"""
-    pairs = []
-    if not os.path.isdir(data_dir): return pairs
-    for fn in sorted(os.listdir(data_dir)):
-        if not fn.endswith('.xyz'): continue
-        base = fn[:-4]  # remove .xyz
-        # Split on last '-' to get direction (y or z)
-        m = re.match(r'(.+)-([yz])$', base)
-        if not m: continue
-        core, direction = m.group(1), m.group(2)
-        # Split into acceptor and donor
-        parts = core.split('_')
-        if len(parts) != 2: continue
-        acceptor, donor = parts[0], parts[1]
-        pairs.append({
-            'filename': fn, 'donor': donor, 'acceptor': acceptor,
-            'direction': direction, 'label': f"{donor} + {acceptor} ({direction})"
-        })
-    return pairs
-
-def get_unique_donors(pairs):
-    seen = set(); result = []
-    for p in pairs:
-        if p['donor'] not in seen: seen.add(p['donor']); result.append(p['donor'])
-    return result
-
-def get_unique_acceptors(pairs, donor=None):
-    seen = set(); result = []
-    for p in pairs:
-        if donor and p['donor'] != donor: continue
-        if p['acceptor'] not in seen: seen.add(p['acceptor']); result.append(p['acceptor'])
-    return result
-
-# ─── Session class (adapted from gui_fitreq.py) ───
-
-class FitReqSession:
-    _initialized = False  # class-level flag: setup/loadTypes done once per process
-
-    def __init__(self, xyz_path, dof_file):
-        self.xyz_path = xyz_path
-        self.dof_file = dof_file
-        self.dof_data = parse_dof_file(self.dof_file)
-
-        # One-time C++ library initialization (cannot reload types in same process —
-        # calling loadTypes() twice causes "ElementType is duplicated" crash)
-        if not FitReqSession._initialized:
-            fit.setVerbosity(0, PrintDOFs=0, PrintfDOFs=0, PrintBeforReg=0, PrintAfterReg=0)
-            fit.setup(imodel=2, EvalJ=1, WriteJ=1, Regularize=1, Epairs=1)
-            fit.setGlobalParams(kMorse=1.7, Lepairs=0.9)
-            fit.loadTypes()
-            FitReqSession._initialized = True
-
-        # Per-system loading (safe to repeat)
-        self._load_system(xyz_path)
-
-    def _load_system(self, xyz_path):
-        """Load XYZ + DOF selection into C++ and parse grid. Safe to call multiple times."""
-        self.xyz_path = xyz_path
-        fit.loadDOFSelection(fname=self.dof_file)
-        fit.loadXYZ(xyz_path, bAddEpairs=True)
-        fit.getBuffs()
-
-        self.dof_names = fit.loadDOFnames(self.dof_file)
-        self.nDOFs = len(self.dof_names)
-
-        # Parse reference grid
-        result = parse_xyz_to_grid(xyz_path)
-        if result[0] is None:
-            raise RuntimeError(f"Failed to parse {xyz_path}")
-        self.Gref, self.angles, self.distances, self.seq, self.Erefs_raw = result
-        self.GRS, _ = shift_grid(self.Gref)
-
-    def _load_grid(self):
-        """Re-parse grid from current xyz_path (after clearSamples + loadXYZ)."""
-        result = parse_xyz_to_grid(self.xyz_path)
-        if result[0] is None:
-            raise RuntimeError(f"Failed to parse {self.xyz_path}")
-        self.Gref, self.angles, self.distances, self.seq, self.Erefs_raw = result
-        self.GRS, _ = shift_grid(self.Gref)
-
-    def evaluate(self, dof_values, kMorse, Lepairs):
-        """Set DOFs, evaluate model energies, map to 2D grid."""
-        fit.setGlobalParams(kMorse=kMorse, Lepairs=Lepairs)
-        for i in range(self.nDOFs):
-            fit.DOFs[i] = dof_values[i]
-        _, Es, _ = fit.getEs(bOmp=False, bDOFtoTypes=True, bEs=True, bFs=False)
-        Gm = np.full_like(self.Gref, np.nan)
-        nmap = min(len(Es), len(self.seq))
-        for i in range(nmap):
-            irow, icol = self.seq[i]
-            Gm[irow, icol] = Es[i]
-        return Gm
+from fitreq_backend import (
+    parse_xyz_to_grid, shift_grid, polar_to_cartesian, extract_min_curves,
+    parse_first_fragment, parse_dof_file, write_dof_file,
+    scan_data_dir, get_unique_donors, get_unique_acceptors,
+    FitReqSession, ev2kcal,
+)
 
 # ─── Main GUI ───
 
@@ -426,6 +154,12 @@ class FitReqGUI(QMainWindow):
         self.chk_smooth.setChecked(True)
         self.chk_smooth.stateChanged.connect(self._toggle_smooth)
         layout.addRow(self.chk_smooth)
+
+        # ── Ignore Hb (zero H-bond params from AtomTypes.dat)
+        self.chk_ignore_hb = QCheckBox("Ignore Hb")
+        self.chk_ignore_hb.setChecked(True)
+        self.chk_ignore_hb.stateChanged.connect(self.trigger_update)
+        layout.addRow(self.chk_ignore_hb)
 
         # ── Relaxation params
         layout.addRow(QLabel("<b>Relaxation</b>"))
@@ -624,7 +358,7 @@ class FitReqGUI(QMainWindow):
                 sc.setData([], [])
                 continue
             try:
-                atoms = parse_first_fragment(self.session.xyz_path)
+                atoms = parse_first_fragment(self.session.xyz_path, fit)
             except Exception as e:
                 print(f"_update_atom_overlay: {e}")
                 sc.setData([], [])
@@ -667,7 +401,7 @@ class FitReqGUI(QMainWindow):
         if self.session is None: return
         dof_values = [s.value() for s in self.dof_spins]
         kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
-        Gm = self.session.evaluate(dof_values, kM, Lep)
+        Gm = self.session.evaluate(dof_values, kM, Lep, bIgnoreHb=self.chk_ignore_hb.isChecked())
 
         # Shift both ref and model by the same amount (ref's last-column min at r=20Å)
         GRS_shifted, ref_shift = shift_grid(self.session.Gref)
