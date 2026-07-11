@@ -273,6 +273,12 @@ class FitREQ { public:
 
     std::vector<Atoms*> samples;    // ToDo: would be more convenient to store Atoms* rather than Atoms
 
+    void clearSamples(){
+        for(int i=0; i<samples.size(); i++){ delete samples[i]; }
+        samples.clear();
+        nbatch = 0;
+    }
+
     MM::BuilderBase builder;
     MMFFparams* params=0; 
 
@@ -655,6 +661,10 @@ void addAndReorderEpairs(Atoms*& atoms) {
     //printf("addAndReorderEpairs(): after buildBondsAndEpairs nat=%d n0=%d\n", atoms->natoms, atoms->n0);
     //builder.checkNumberOfBonds(true, false);
     for(int i=0; i<natbak; i++){ atoms->charge[i] = bak->charge[i]; }
+    // Electron pair atoms (added by builder) have uninitialized charges from _realloc
+    // Epairs are dummy atoms — their charge is 0; H-bond interaction is controlled by
+    // the H parameter in typeREQs, not by Coulomb charge. Zero them to prevent garbage.
+    for(int i=natbak; i<atoms->natoms; i++){ atoms->charge[i] = 0.0; }
     // Get electron pair information from builder
     Vec2i* bs   =nullptr;    // electron pair bond { ia= Host_atom_index,  ja=Electron_Pair_Index }
     Vec3d* dirs =nullptr;    // direction of electron pair bond  (Builder will allocate bs,dirs internally )
@@ -1013,7 +1023,7 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
 
 __attribute__((hot)) 
 double evalSample( int isamp, const Atoms* atoms, double wi, Quat4d* fREQs ) const {
-    printf( "evalSample() isamp: %i imodel: %i buseTypeQ: %i \n", isamp, imodel, buseTypeQ );
+    //printf( "evalSample() isamp: %i imodel: %i buseTypeQ: %i \n", isamp, imodel, buseTypeQ );
     //double wi   = (weights)? weights[isamp] : 1.0; 
     const AddedData* adata = (const AddedData*)(atoms->userData);
     alignas(32) double Qs  [atoms->natoms];
@@ -2109,7 +2119,7 @@ double evalExampleDerivs_MorseQH2( int i0, int ni, int j0, int nj, int* __restri
         if(dEdREQs)dEdREQs[i].add(fREQi);
     }
     //printAtomParamDerivs( ni+nj, dEdREQs, isamp_debug );
-    printf( "CPU debug Etot= %g\n", Etot );
+    //printf( "CPU debug Etot= %g\n", Etot );
     return Etot;
 }
 

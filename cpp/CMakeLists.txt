@@ -75,6 +75,7 @@ include_directories(
 add_library(FitREQ_lib SHARED libs/FitREQ_lib.cpp)
 set_target_properties(FitREQ_lib PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/Build/libs/Molecular"
+    LINK_FLAGS "-rdynamic"
 )
 
 if(WITH_OMP AND OpenMP_CXX_FOUND)

@@ -5,6 +5,27 @@
 #include "testUtils.h"
 #include "FitREQ.h"
 
+// --- Segfault handler: prints stack trace on crash (near-zero overhead) ---
+#include <execinfo.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+static void crash_handler(int sig) {
+    void *bt[64];
+    int n = backtrace(bt, 64);
+    fprintf(stderr, "\n=== CRASH (signal %d) — C++ stack trace ===\n", sig);
+    backtrace_symbols_fd(bt, n, STDERR_FILENO);
+    fprintf(stderr, "=== End stack trace ===\n");
+    _exit(sig);
+}
+__attribute__((constructor)) static void init_crash_handler() {
+    signal(SIGSEGV, crash_handler);
+    signal(SIGABRT, crash_handler);
+    signal(SIGFPE,  crash_handler);
+    signal(SIGBUS,  crash_handler);
+}
+// --- End segfault handler ---
+
 MMFFparams params;
 FitREQ W;
 
@@ -108,6 +129,8 @@ void loadTypes( const char* fname_ElemTypes, const char* fname_AtomTypes ){
 
 int loadXYZ( const char* fname, bool bAddEpairs, bool bOutXYZ, bool bEvalOnlyCorrections ){ W.bEvalOnlyCorrections=bEvalOnlyCorrections; return W.loadXYZ( fname, bAddEpairs, bOutXYZ );}
 
+void clearSamples(){ W.clearSamples(); }
+
 void setWeights( int n, double* weights ){
    _realloc( W.weights, n );
    for(int i=0; i<n; i++){ W.weights[i]=weights[i]; }     
@@ -157,7 +180,7 @@ void setTypeToDOFs  (int i, double* REQ ){ W.setTypeToDOFs  ( i, *(Quat4d*)REQ )
 void getTypeFromDOFs(int i, double* REQ ){ W.getTypeFromDOFs( i, *(Quat4d*)REQ ); }
 
 double getEs( double* Es, double* Fs, bool bOmp, bool bDOFtoTypes, char* xyz_name){
-    printf( "getEs() imodel %i nDOFs %i bOmp %i bDOFtoTypes %i bEvalOnlyCorrections=%i xyz_name=%s @DOFtoTyp=%p  @Es=%p @Fs=%p \n", W.imodel, W.nDOFs, bOmp, bDOFtoTypes, W.bEvalOnlyCorrections, xyz_name, W.DOFtoTyp, Es, Fs );
+    //printf( "getEs() imodel %i nDOFs %i bOmp %i bDOFtoTypes %i bEvalOnlyCorrections=%i xyz_name=%s @DOFtoTyp=%p  @Es=%p @Fs=%p \n", W.imodel, W.nDOFs, bOmp, bDOFtoTypes, W.bEvalOnlyCorrections, xyz_name, W.DOFtoTyp, Es, Fs );
     //W.imodel=imodel;
     if(xyz_name){ W.xyz_out=xyz_name; W.bSaveSampleToXYZ=true; }else{ W.bSaveSampleToXYZ=false; }
     if(bDOFtoTypes)W.DOFsToTypes(); 

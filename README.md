@@ -174,3 +174,94 @@ FitHBonds/
 - **Library reloading**: `ctypes.CDLL` with `RTLD_LOCAL` prevents multiple loads in one Python session
 
 See [doc/status.md](doc/status.md) for the full list of what works, what doesn't, and future todos.
+
+
+---
+
+## Reference data
+
+The quantum-chemistry reference data (DFT dimer scan energies) is stored externally:
+
+```
+/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/
+```
+
+### Directory structure
+
+| Path | Contents |
+|---|---|
+| `confs/wb97m-split/` | **wB97M-V** XYZ scan files (e.g. `H2O-A1_H2O-D1-y.xyz`) — primary reference |
+| `confs/b3lyp/` | **B3LYP** XYZ files (e.g. `C4H3NO2-D1_H2O-A1.xyz`) |
+| `confs/wb97m/` | wB97M XYZ (unsplit) |
+| `confs/wb97m-esym/` | wB97M with energy symmetrization |
+| `data/DFT-wb97m/` | wB97M processed `.dat`/`.npz` energy grids |
+| `data/DFT-b3lyp/` | B3LYP processed `.dat`/`.npz` energy grids |
+| `data/dftbp/`, `data/gfn2-xtb/`, etc. | Semi-empirical methods for comparison |
+
+Older DFT_2D reference data (used in FireCore `opt_2D_old.py`):
+```
+/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/FitREQ/DFT_2D/
+```
+
+### Data preprocessing pipeline
+
+The preprocessing scripts live in the [FireCore](https://github.com/ProkopHapala/FireCore) repo (not copied to FitHBonds):
+
+**Step 1 — Add electron pairs to XYZ files:** `tests/tFitREQ/add_epairs.py`
+
+```bash
+# Process all .xyz files in a directory:
+python tests/tFitREQ/add_epairs.py -i input_dir/ -o output_dir/ --mode epairs --lepair 1.0
+
+# Process one file:
+python tests/tFitREQ/add_epairs.py -i scan.xyz -o scan_ep.xyz
+```
+
+Core logic in `pyBall/FitREQutils.py`:
+- `process_one_file()` — processes an entire XYZ movie frame-by-frame
+- `process_frame()` — splits each frame at `n0`, adds epairs to each fragment
+- `build_fragment()` — builds `AtomicSystem` with epairs/sigma holes from `AtomTypes.dat`
+
+**Step 2 — Save as `.npz`/`.dat` grids:** `tests/tFitREQ/opt_2D_new.py`
+
+```bash
+# Plot reference only and save grids:
+python opt_2D_new.py --mode plot -i ../tFitREQ_PN/wb97m-split/H2O-A1_H2O-D1-y.xyz \
+    --save-data-prefix out_data --save-fmt both
+
+# Fit and save ref + model + diff grids:
+python opt_2D_new.py --mode fit -i ../tFitREQ_PN/wb97m-split/H2O-A1_H2O-D1-y.xyz \
+    --save-data-prefix out_data --save-fmt both
+```
+
+Output files:
+- `out_data__ref.npz` / `out_data__ref.dat` — reference energy grid
+- `out_data__model.npz` / `out_data__model.dat` — model energy grid
+- `out_data__diff.npz` / `out_data__diff.dat` — difference grid
+- `out_data__ref_lines.npz` — minimum energy curves
+
+Saving functions in `pyBall/FitREQutils.py`:
+- `save_data()` — saves ref/model/diff grids as `.npz` + `.dat`
+- `save_grid_npz()` — `np.savez(filepath, angles=..., distances=..., grid=...)`
+- `save_min_lines_npz()` — saves minimum energy curves
+
+### Data flow
+
+```
+Raw DFT .xyz files (CARBSIS/.../confs/wb97m-split/)
+    │
+    ├── add_epairs.py  →  .xyz with epairs added
+    │
+    └── opt_2D_new.py --mode plot  →  .npz grids (ref only)
+        opt_2D_new.py --mode fit   →  .npz grids (ref + model + diff)
+```
+
+### Scripts referencing reference data paths
+
+| Script | Path used |
+|---|---|
+| `opt_mini.py` | `wb97m_input/C4H3NO2-D1_H2O-A1.xyz` (relative, data not in repo) |
+| `opt_2D_2.py` | `wb97m_input/` (relative) or `/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/FitREQ/DFT_2D/` (FireCore version) |
+| `opt_2D_new.py` (FireCore) | `../tFitREQ_PN/wb97m-split/` or `/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/` |
+| `check_fitREQ_energy_ocl.py` | `tests/tFitREQ/HHalogens/porcessed/` (not in repo) |
+| `plot_ocl_energy.py` | `wb97m_input/H2O-A1_H2O-D1.xyz` (not in repo) |

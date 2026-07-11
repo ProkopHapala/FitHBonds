@@ -183,6 +183,14 @@ def loadXYZ(fname, bAddEpairs=False, bOutXYZ=False, bEvalOnlyCorrections=False )
     nbatch = lib.loadXYZ(cstr(fname), bAddEpairs, bOutXYZ, bEvalOnlyCorrections)
     return nbatch
 
+# void clearSamples()
+lib.clearSamples.argtypes  = []
+lib.clearSamples.restype   = None
+def clearSamples():
+    lib.clearSamples()
+    global nbatch
+    nbatch = 0
+
 # void exportSampleToXYZ(int i, const char* fname)
 lib.exportSampleToXYZ.argtypes = [c_int, c_char_p]
 lib.exportSampleToXYZ.restype  = None
