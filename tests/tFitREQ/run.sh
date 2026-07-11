@@ -5,9 +5,8 @@
 
 #echo "#=========== Compile C++"
 wd=`pwd`
-cd ../../cpp/Build/libs/Molecular/
+cd ../../cpp/Build
 pwd
-rm   libFitREQ_lib.so
 make -j4 FitREQ_lib
 cd $wd
 
@@ -34,7 +33,7 @@ echo "#=========== RUN"
 #python3 -u opt_2D.py 
 #python3 -u check_fitREQ_derivs.py
 #python3 -u check_fitREQ_derivs.py 2> asan.log | tee OUT-FitREQ-check_derivs
-python3 -u check_fitREQ_ocl_cpp_derivs_.py  2>1 | tee OUT-FitREQ-check_derivs
+python3 -u test_linear_epair_headless.py
 #python3 -u check_fitREQ_ocl_cpp.py         2>1 | tee OUT-check_FitREQ_error_ocl_vs_cpu
 
 #python3 opt_2D.py

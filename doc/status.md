@@ -34,10 +34,21 @@ FitHBonds is a C++ library with Python bindings for fitting hydrogen bond intera
 - **Model macros**: `ENERGY_MorseQ_PAIR`, `ENERGY_LJQH2_PAIR`, `MODEL_MorseQ_PAIR`, etc.
 - **Derivative tests**: Compares CPU vs GPU analytical derivatives
 
+### Linear Epair Correction Fitting
+
+- **C++ streamed normal equations**: `buildNormalEqs_EpairR4blobLorentz()` accumulates `A^TWA`, `A^Twb`, `sumWB2` directly in C++ — no design matrix materialized
+- **Fixed atom baseline**: `evalSampleBaseAtoms()` computes atom-only Morse+Coulomb energy (epairs skipped, no epair electrostatics)
+- **Finite-support epair basis**: `Basis_EpairR4blobLorentz` — R4blob envelope × Lorentzian, 2 basis functions per epair–atom type pair
+- **Python solver**: `tests/tFitREQ/linear_fit.py` — diagonal-prior `linear_solve()`, NNLS, conditioning report, RSS diagnostics
+- **Parity test**: `test_linear_epair_headless.py` verifies streamed normal equations match explicit Python matrix construction
+
+Key design: RESP charges and Morse parameters are fixed; only epair short-range correction coefficients are fitted linearly.
+
 ### Test Scripts
 
 | Script | Status | Notes |
 |--------|--------|-------|
+| `test_linear_epair_headless.py` | Works | Headless parity test for streamed epair normal equations |
 | `opt_mini.py` | Works | CPU-only optimization; blocks on `plt.show()` |
 | `check_fitREQ_ocl_cpp_derivs_.py` | Partial | CPU path works; GPU path needs matching XYZ/DOF data |
 | `check_fitREQ_ocl_cpp.py` | Partial | Needs matching atom types in XYZ and DOF file |

@@ -11,6 +11,7 @@ Given a set of dimer interaction energy curves (e.g., from DFT / wB97M-V), FitHB
 2. **Evaluates interaction energies** using LJ or Morse models with hydrogen-bond corrections
 3. **Optimizes force-field parameters** (REQH: Radius, Energy, charge, H-bond strength) to minimize the RMS error vs reference
 4. **Compares CPU and GPU results** — analytical derivatives checked against numerical finite differences
+5. **Linear epair correction fitting** — streamed normal equations for finite-support electron-pair short-range corrections on top of a fixed atom-only Morse+Coulomb baseline (no design matrix materialized)
 
 The code is header-only C++ (except the single `FitREQ_lib.cpp` wrapper) with Python bindings via `ctypes`.
 
@@ -109,6 +110,17 @@ import numpy as np
 print(f'Loaded {len(Erefs)} samples, RMSE = {np.sqrt(np.mean((Es - Erefs)**2)):.3f} eV')
 "
 ```
+
+### Linear epair fitting test (`test_linear_epair_headless.py`)
+
+Headless parity test verifying streamed C++ normal equations match explicit Python matrix construction.
+
+```bash
+cd tests/tFitREQ
+./run.sh   # builds C++ lib and runs the headless test
+```
+
+The Python solver (`linear_fit.py`) provides diagonal-prior `linear_solve()`, NNLS, conditioning report, and RSS diagnostics.
 
 ### Optimization test (`opt_mini.py`)
 

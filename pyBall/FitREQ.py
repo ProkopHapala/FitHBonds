@@ -106,6 +106,40 @@ def setWeights(weights):
     bWeightsSet = True
     n = len(weights)
     lib.setWeights(n, _np_as(weights,c_double_p))
+
+lib.getNPairCols.argtypes = []
+lib.getNPairCols.restype = c_int
+def getNPairCols():
+    """Return total number of epair correction columns (rebuilds pairFits in C++)."""
+    return lib.getNPairCols()
+
+lib.buildNormalEqs_EpairR4blobLorentz.argtypes = [c_int, c_double_p, c_double_p]
+lib.buildNormalEqs_EpairR4blobLorentz.restype = c_double
+def buildNormalEqs_EpairR4blobLorentz():
+    """Build streamed normal equations for epair R4blob-Lorentz basis.
+
+    Returns (ATWA, ATWb, sumWB2) where ATWA is (npar,npar), ATWb is (npar,),
+    and sumWB2 is the scalar sum(w*b^2).  No design matrix is materialized."""
+    npar = getNPairCols()
+    ATWA = np.zeros((npar, npar))
+    ATWb = np.zeros(npar)
+    sumWB2 = lib.buildNormalEqs_EpairR4blobLorentz(npar, _np_as(ATWA,c_double_p), _np_as(ATWb,c_double_p))
+    return ATWA, ATWb, sumWB2
+
+lib.evalSampleCorrectionPhi_EpairR4blobLorentz.argtypes = [c_int, c_int, c_double_p]
+lib.evalSampleCorrectionPhi_EpairR4blobLorentz.restype = None
+def evalSampleCorrectionPhi_EpairR4blobLorentz(isamp, npar=None):
+    """Per-sample correction basis vector phi[npar] for parity testing."""
+    if npar is None: npar = getNPairCols()
+    phi = np.zeros(npar)
+    lib.evalSampleCorrectionPhi_EpairR4blobLorentz(isamp, npar, _np_as(phi,c_double_p))
+    return phi
+
+lib.evalSampleBaseAtoms.argtypes = [c_int]
+lib.evalSampleBaseAtoms.restype = c_double
+def evalSampleBaseAtoms(isamp):
+    """Fixed atom-only Morse+Coulomb cross-fragment energy for sample isamp."""
+    return lib.evalSampleBaseAtoms(isamp)
     
 # double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
 lib.run.argtypes  = [c_int, c_int, c_int, c_double, c_double, c_double, c_double, c_bool]

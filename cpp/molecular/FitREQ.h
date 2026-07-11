@@ -248,6 +248,11 @@ class FitREQ { public:
 
     std::vector<int> typesPresent;
     std::vector<int> fittedTypes;
+    /// @brief Per-type-pair column offset for epair correction coefficients in the linear fit
+    /// Used by buildPairFits() to map (epairType, atomType) -> contiguous column block in phi[]
+    struct PairFit{ int epairCol=-1; };
+    std::vector<PairFit> pairFits;
+    int nPairCols = 0; ///< total number of linear correction columns across all type pairs
 
     // parameters
     int    iWeightModel    = 1;    // weight of model energy 1=linear, 2=cubic_smooth_step  
@@ -261,6 +266,7 @@ class FitREQ { public:
     //double kMorse          = 1.7;
     double kMorse            = 1.8;
     double Lepairs           = 1.0;
+    double linearEpairCutoff = 3.0;
     
 
     // check pairwise repulsion betwee atoms within one sample
@@ -1019,6 +1025,144 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
             //isEp[iE] = 1;
         }
     }
+}
+
+/// @brief Finite-support epair basis: R4blob envelope × Lorentzian, 2 functions per epair–atom pair
+/// phi[0] = (1-u²)²  (compact blob),  phi[1] = (1-u²)²/(w²+r²)  (blob × Lorentzian)
+/// Vanishes at r>=rc.  w is the epair type's R parameter (width).
+struct Basis_EpairR4blobLorentz{
+    static constexpr int nEpair = 2;
+    double rc;
+    Basis_EpairR4blobLorentz(double rc_) : rc(rc_){}
+    inline void evalEpair(double r, double w, double* phi, int col)const{
+        const double u = r/rc;
+        if(u>=1.0) return;
+        const double f = 1.0-u*u;
+        const double fc = f*f;
+        phi[col  ] += fc;
+        phi[col+1] += fc/(w*w+r*r);
+    }
+};
+
+/// @brief Scan all samples and assign contiguous epair correction column offsets per (epairType, atomType) pair
+void buildPairFits(){
+    pairFits.assign(ntype*ntype, PairFit{});
+    nPairCols = 0;
+    for(const Atoms* atoms : samples){
+        const AddedData* adata = (const AddedData*)atoms->userData;
+        for(int i=0; i<atoms->natoms; i++){
+            if(adata->host[i]<0) continue;
+            const int te = atoms->atypes[i];
+            if(typToREQ[te].w<0) continue;
+            for(int j=0; j<atoms->natoms; j++){
+                if(adata->host[j]>=0) continue;
+                const int ta = atoms->atypes[j];
+                PairFit& fit = pairFits[te*ntype + ta];
+                if(fit.epairCol>=0) continue;
+                fit.epairCol = nPairCols;
+                pairFits[ta*ntype + te] = fit;
+                nPairCols += Basis_EpairR4blobLorentz::nEpair;
+            }
+        }
+    }
+}
+
+/// @brief Fixed atom-only Morse+Coulomb cross-fragment energy — epairs skipped, no epair electrostatics
+/// This is the baseline subtracted from Eref to form the residual target b for linear epair fitting
+double evalSampleBaseAtoms(int isamp)const{
+    const Atoms* atoms = samples[isamp];
+    const AddedData* adata = (const AddedData*)atoms->userData;
+    const int j0=0, nj=atoms->n0;
+    const int i0=atoms->n0, ni=atoms->natoms-atoms->n0;
+    double E=0.0;
+    for(int ii=0; ii<ni; ii++){
+        const int i=i0+ii;
+        if(adata->host[i]>=0) continue;
+        const Quat4d& REQi=typeREQs[atoms->atypes[i]];
+        for(int jj=0; jj<nj; jj++){
+            const int j=j0+jj;
+            if(adata->host[j]>=0) continue;
+            const Quat4d& REQj=typeREQs[atoms->atypes[j]];
+            const double r=(atoms->apos[j]-atoms->apos[i]).norm();
+            const double R0=REQi.x+REQj.x;
+            const double E0=REQi.y*REQj.y;
+            double H=REQi.w*REQj.w;
+            if(H>=0.0) H=0.0;
+            const double e=exp(-kMorse*(r-R0));
+            E += E0*((1.0+H)*e*e-2.0*e) + atoms->charge[i]*atoms->charge[j]*COULOMB_CONST/r;
+        }
+    }
+    return E;
+}
+
+/// @brief Evaluate the epair correction basis vector phi[npar] for one sample
+/// Only epair–atom cross-fragment pairs contribute (bEpi != bEpj); atom–atom and epair–epair are skipped
+/// @tparam Basis finite-support epair basis with evalEpair(r, w, phi, col)
+template<typename Basis>
+void evalSampleCorrectionPhi(int isamp, const Basis& basis, double* phi, int npar)const{
+    const Atoms* atoms=samples[isamp];
+    const AddedData* adata=(const AddedData*)atoms->userData;
+    for(int k=0; k<npar; k++) phi[k]=0.0;
+    alignas(32) Vec3d apos[atoms->natoms];
+    alignas(32) double Qs[atoms->natoms];
+    fillTempArrays(atoms, apos, Qs);
+    const int j0=0, nj=atoms->n0;
+    const int i0=atoms->n0, ni=atoms->natoms-atoms->n0;
+    for(int ii=0; ii<ni; ii++){
+        const int i=i0+ii;
+        const bool bEpi=adata->host[i]>=0;
+        for(int jj=0; jj<nj; jj++){
+            const int j=j0+jj;
+            const bool bEpj=adata->host[j]>=0;
+            if(bEpi==bEpj) continue;
+            const int te=atoms->atypes[bEpi ? i : j];
+            const int ta=atoms->atypes[bEpi ? j : i];
+            const PairFit& fit=pairFits[te*ntype+ta];
+            if(fit.epairCol<0) continue;
+            basis.evalEpair((apos[j]-apos[i]).norm(), typeREQs[te].x, phi, fit.epairCol);
+        }
+    }
+}
+
+/// @brief Accumulate one sample's contribution into the normal equations (streamed, no design matrix)
+void accumNormalEqs(int npar, const double* phi, double b, double w, double* ATWA, double* ATWb, double& sumWB2)const{
+    sumWB2 += w*b*b;
+    for(int p=0; p<npar; p++){
+        const double wp=w*phi[p];
+        ATWb[p] += wp*b;
+        for(int q=0; q<=p; q++) ATWA[p*npar+q] += wp*phi[q];
+    }
+}
+
+/// @brief Serial streamed normal-equation builder: loops samples, evaluates phi, accumulates ATWA/ATWb/sumWB2
+/// Fills upper triangle then mirrors to lower.  Weights from weights[] or 1.0 if null.
+template<typename Basis>
+void buildNormalEqs(double* ATWA, double* ATWb, double& sumWB2, const Basis& basis)const{
+    const int npar=nPairCols;
+    for(int i=0; i<npar*npar; i++) ATWA[i]=0.0;
+    for(int i=0; i<npar; i++) ATWb[i]=0.0;
+    sumWB2=0.0;
+    std::vector<double> phi(npar);
+    for(int isamp=0; isamp<samples.size(); isamp++){
+        const double w=weights ? weights[isamp] : 1.0;
+        if(!(w>=0.0) || !std::isfinite(w)) continue;
+        evalSampleCorrectionPhi(isamp, basis, phi.data(), npar);
+        accumNormalEqs(npar, phi.data(), samples[isamp]->Energy-evalSampleBaseAtoms(isamp), w, ATWA, ATWb, sumWB2);
+    }
+    for(int p=0; p<npar; p++) for(int q=0; q<p; q++) ATWA[q*npar+p]=ATWA[p*npar+q];
+}
+
+/// @brief Convenience wrapper: rebuild pairFits then buildNormalEqs with Basis_EpairR4blobLorentz
+void buildNormalEqs_EpairR4blobLorentz(double* ATWA, double* ATWb, double& sumWB2){
+    buildPairFits();
+    buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairR4blobLorentz(linearEpairCutoff));
+}
+
+/// @brief Per-sample phi for parity testing — rebuilds pairFits, checks npar, delegates to template
+void evalSampleCorrectionPhi_EpairR4blobLorentz(int isamp, double* phi, int npar){
+    buildPairFits();
+    if(npar!=nPairCols){ printf("ERROR evalSampleCorrectionPhi: npar=%i expected=%i\n", npar, nPairCols); abort(); }
+    evalSampleCorrectionPhi(isamp, Basis_EpairR4blobLorentz(linearEpairCutoff), phi, npar);
 }
 
 __attribute__((hot)) 

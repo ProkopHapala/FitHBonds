@@ -138,6 +138,34 @@ void setWeights( int n, double* weights ){
 
 int export_Erefs( double* Erefs ){ return W.export_Erefs( Erefs ); }
 
+/// @brief Return total number of epair correction columns (rebuilds pairFits)
+int getNPairCols(){
+    W.buildPairFits();
+    return W.nPairCols;
+}
+
+/// @brief Build streamed normal equations for epair R4blob-Lorentz basis; returns sumWB2
+/// @param npar must match W.nPairCols (checked)
+/// @param ATWA output npar×npar matrix (row-major)
+/// @param ATWb output npar vector
+double buildNormalEqs_EpairR4blobLorentz(int npar, double* ATWA, double* ATWb){
+    W.buildPairFits();
+    if(npar!=W.nPairCols){ printf("ERROR buildNormalEqs_EpairR4blobLorentz(): npar=%i expected=%i\n", npar, W.nPairCols); abort(); }
+    double sumWB2;
+    W.buildNormalEqs_EpairR4blobLorentz(ATWA, ATWb, sumWB2);
+    return sumWB2;
+}
+
+/// @brief Per-sample correction basis vector for parity testing
+void evalSampleCorrectionPhi_EpairR4blobLorentz(int isamp, int npar, double* phi){
+    W.evalSampleCorrectionPhi_EpairR4blobLorentz(isamp, phi, npar);
+}
+
+/// @brief Fixed atom-only Morse+Coulomb cross-fragment energy for sample isamp
+double evalSampleBaseAtoms(int isamp){
+    return W.evalSampleBaseAtoms(isamp);
+}
+
 double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
     printf( "run(ialg=%i,iparallel=%i,imodel=%i,nstep=%6i,nsamp=%6i) bEvalJ=%i bWriteJ=%i bJ=%i \n", ialg, iparallel, W.imodel, nstep, W.samples.size(),  W.bEvalJ, W.bWriteJ, (W.bEvalJ&&(!W.bWriteJ)) );
     long t0 = getCPUticks();
