@@ -35,7 +35,7 @@ from pyBall import FitREQ as fit
 
 from fitreq_backend import (
     parse_xyz_to_grid, shift_grid, polar_to_cartesian, extract_min_curves,
-    parse_first_fragment, parse_dof_file, write_dof_file,
+    parse_dof_file, write_dof_file,
     scan_data_dir, get_unique_donors, get_unique_acceptors,
     FitReqSession, ev2kcal,
 )
@@ -54,6 +54,8 @@ class FitReqGUI(QMainWindow):
 
         self.ref_e_min, self.ref_e_max = None, None
         self.ref_r_min, self.ref_r_max = None, None
+        self._layout_cache = None  # cache for get_sample_layout result
+        self._apos_persist = None  # cache for get_apos_persist buffer view
         # Build seismic colormap from matplotlib (blue-white-red, darker extremes)
         import matplotlib.pyplot as _plt
         _cmap_mpl = _plt.get_cmap('seismic')
@@ -140,6 +142,7 @@ class FitReqGUI(QMainWindow):
         # ── View mode
         self.combo_view = QComboBox()
         self.combo_view.addItems(["Polar [angle,distance]", "Cartesian [x,y]"])
+        self.combo_view.setCurrentIndex(1)  # default to Cartesian
         self.combo_view.currentIndexChanged.connect(self.trigger_update)
         layout.addRow("View:", self.combo_view)
 
@@ -187,13 +190,12 @@ class FitReqGUI(QMainWindow):
         btn_relax.clicked.connect(self.run_relax)
         layout.addRow(btn_relax)
 
-        # ── DOF params (populated after session loads)
-        layout.addRow(QLabel("<b>DOF Parameters</b>"))
+        # ── Type params (populated after session loads)
+        layout.addRow(QLabel("<b>Type Parameters</b>"))
         self.dof_container = QWidget()
         self.dof_layout = QFormLayout(self.dof_container)
         layout.addRow(self.dof_container)
-        self.dof_spins = []
-        self.k_spins = []
+        self.type_param_spins = {}  # ityp -> [4 QDoubleSpinBox]
 
         # Connections
         self.spin_kMorse.valueChanged.connect(self.trigger_update)
@@ -225,6 +227,8 @@ class FitReqGUI(QMainWindow):
             # Reload XYZ in same process — clear old samples first
             fit.clearSamples()
             self.session._load_system(xyz_path)
+            self._layout_cache = None  # invalidate cache on new system
+            self._apos_persist = None
             self.ref_e_min = self.ref_e_max = None
             self.ref_r_min = self.ref_r_max = None
             self.do_evaluate_and_plot()
@@ -233,6 +237,8 @@ class FitReqGUI(QMainWindow):
         try:
             self.session = FitReqSession(xyz_path, self.dof_file)
             self._init_dof_spins()
+            self._layout_cache = None  # invalidate cache on new system
+            self._apos_persist = None
             self.ref_e_min = self.ref_e_max = None
             self.ref_r_min = self.ref_r_max = None
             self.do_evaluate_and_plot()
@@ -242,26 +248,28 @@ class FitReqGUI(QMainWindow):
 
     def _init_dof_spins(self):
         # Clear old spins
-        for s in self.dof_spins + self.k_spins:
-            s.deleteLater()
-        self.dof_spins = []; self.k_spins = []
+        for spins in self.type_param_spins.values():
+            for s in spins: s.deleteLater()
+        self.type_param_spins = {}
         # Remove old rows
         while self.dof_layout.rowCount() > 0:
             self.dof_layout.removeRow(0)
-        # Create new
-        for i, d in enumerate(self.session.dof_data):
+        # Create spin boxes for each present type's R,E,Q,H
+        comp_names = ['R', 'E', 'Q', 'H']
+        for tinfo in self.session.get_present_types():
+            ityp = tinfo['ityp']; name = tinfo['name']; reqh = tinfo['REQH']
             row = QHBoxLayout()
-            val_spin = QDoubleSpinBox()
-            val_spin.setRange(-10.0, 10.0); val_spin.setDecimals(5); val_spin.setSingleStep(0.01)
-            val_spin.setValue(d['xstart'])
-            val_spin.valueChanged.connect(self.trigger_update)
-            k_spin = QDoubleSpinBox()
-            k_spin.setRange(0.0, 1000.0); k_spin.setDecimals(3); k_spin.setSingleStep(0.1)
-            k_spin.setValue(d['K0'])
-            row.addWidget(val_spin); row.addWidget(QLabel(" K:")); row.addWidget(k_spin)
-            self.dof_spins.append(val_spin); self.k_spins.append(k_spin)
-            name = self.session.dof_names[i] if i < len(self.session.dof_names) else f"DOF{i}"
-            self.dof_layout.addRow(f"{name}:", row)
+            spins = []
+            for c in range(4):
+                s = QDoubleSpinBox()
+                s.setRange(-10.0, 10.0); s.setDecimals(5); s.setSingleStep(0.01)
+                s.setValue(reqh[c])
+                s.valueChanged.connect(self.trigger_update)
+                row.addWidget(QLabel(comp_names[c])); row.addWidget(s)
+                spins.append(s)
+            self.type_param_spins[ityp] = spins
+            label = f"{name} (n={tinfo['count']}):"
+            self.dof_layout.addRow(label, row)
 
     def _create_plots(self):
         container = QWidget()
@@ -345,7 +353,9 @@ class FitReqGUI(QMainWindow):
         self.gfx.setRenderHint(self._painter_smooth, self.chk_smooth.isChecked())
 
     def _update_atom_overlay(self, bCart):
-        """Show/hide atom dots and labels on cartesian plots."""
+        """Show/hide atom dots and labels on cartesian plots.
+        Uses C++ getSampleLayout for static layout and apos_persist buffer for
+        positions after energy evaluation. No disk I/O."""
         direction = self.combo_direction.currentText()  # "y" or "z"
         for key in self.atom_scatters:
             sc = self.atom_scatters[key]
@@ -358,50 +368,63 @@ class FitReqGUI(QMainWindow):
                 sc.setData([], [])
                 continue
             try:
-                atoms = parse_first_fragment(self.session.xyz_path, fit)
+                if self._layout_cache is None:
+                    self._layout_cache = self.session.get_sample_layout(0)
+                    self._layout_cache['type_names'] = self.session.get_atom_type_names()
+                layout = self._layout_cache
+                # Positions from C++ persistent buffer (filled by getEs during evaluate)
+                if self._apos_persist is None:
+                    self._apos_persist = self.session.get_apos_persist()
+                pos = self._apos_persist[0, :layout['natoms'], :]  # [natoms, 3]
+                host = layout['host']
+                atype = layout['atype']
+                n0 = layout['n0']
+                # First fragment: core atoms 0..n0-1 plus epairs with host<n0
+                idx = np.arange(layout['natoms'])
+                mask = (idx < n0) | ((host >= 0) & (host < n0))
+                pos = pos[mask]
+                host = host[mask]
+                atype = atype[mask]
+                type_names = layout['type_names']
+                is_epair = host >= 0
+                # Map to 2D based on scan direction.
+                # filename "-y" means scan in x-z plane, "-z" means scan in x-y plane.
+                if direction == 'y':
+                    xs = pos[:, 0]
+                    ys = pos[:, 2]
+                else:  # 'z'
+                    xs = pos[:, 0]
+                    ys = pos[:, 1]
+                # Brushes: light blue for epairs, yellow for core atoms
+                brushes = [pg.mkBrush(100, 200, 255, 200) if e else pg.mkBrush(255, 255, 100, 220) for e in is_epair]
+                sc.setData(x=xs, y=ys, brush=brushes, size=5, pen=None, symbol='o')
+                # Text labels: first letter of type name + core index, or E + epair index
+                core_idx = 0; epair_idx = 0
+                for ia, (a, e) in enumerate(zip(atype, is_epair)):
+                    if e:
+                        label = f"E{epair_idx}"; epair_idx += 1
+                    else:
+                        name = type_names[a] if 0 <= a < len(type_names) else "A"
+                        label = f"{name[0]}{core_idx}"; core_idx += 1
+                    txt = pg.TextItem(label, color='w', anchor=(0.5, 0.5))
+                    txt.setPos(xs[ia], ys[ia])
+                    plot.addItem(txt)
+                    self.atom_labels[key].append(txt)
             except Exception as e:
                 print(f"_update_atom_overlay: {e}")
                 sc.setData([], [])
                 continue
-            # NOTE: direction label in filename is swapped w.r.t. molecular axes:
-            # filename "-y" means scan in x-z plane, "-z" means scan in x-y plane.
-            # This is likely a historical naming convention in the scan generation.
-            if direction == 'y':
-                xs = [a[1] for a in atoms]  # x
-                ys = [a[3] for a in atoms]  # z
-            else:  # 'z'
-                xs = [a[1] for a in atoms]  # x
-                ys = [a[2] for a in atoms]  # y
-            # Different symbol for epairs vs core atoms
-            brushes = []
-            for a in atoms:
-                if a[4]:  # epair
-                    brushes.append(pg.mkBrush(100, 200, 255, 200))  # light blue
-                else:
-                    brushes.append(pg.mkBrush(255, 255, 100, 220))  # yellow
-            sc.setData(x=xs, y=ys, brush=brushes, size=5, pen=None, symbol='o')
-            # Add text labels: name + index (e.g. N1, E5)
-            core_idx = 0; epair_idx = 0
-            for ia, a in enumerate(atoms):
-                name = a[0]
-                is_epair = a[4]
-                if is_epair:
-                    label = f"E{epair_idx}"; epair_idx += 1
-                else:
-                    label = f"{name}{core_idx}"; core_idx += 1
-                txt = pg.TextItem(label, color='w', anchor=(0.5, 0.5))
-                txt.setPos(xs[ia], ys[ia])
-                plot.addItem(txt)
-                self.atom_labels[key].append(txt)
 
     def trigger_update(self):
         self.update_timer.start(150)  # 150ms debounce
 
     def do_evaluate_and_plot(self):
         if self.session is None: return
-        dof_values = [s.value() for s in self.dof_spins]
+        type_params = {}
+        for ityp, spins in self.type_param_spins.items():
+            type_params[ityp] = [s.value() for s in spins]
         kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
-        Gm = self.session.evaluate(dof_values, kM, Lep, bIgnoreHb=self.chk_ignore_hb.isChecked())
+        Gm = self.session.evaluate(type_params, kM, Lep)
 
         # Shift both ref and model by the same amount (ref's last-column min at r=20Å)
         GRS_shifted, ref_shift = shift_grid(self.session.Gref)
@@ -503,72 +526,43 @@ class FitReqGUI(QMainWindow):
 
     def save_dofs(self):
         if self.session is None: return
-        fname, _ = QFileDialog.getSaveFileName(self, "Save DOF Selection", "dofSelection_saved.dat", "Data Files (*.dat)")
+        fname, _ = QFileDialog.getSaveFileName(self, "Save Type Params", "typeParams_saved.dat", "Data Files (*.dat)")
         if fname:
-            for i, d in enumerate(self.session.dof_data):
-                d['xstart'] = self.dof_spins[i].value()
-                d['K0'] = self.k_spins[i].value()
-            write_dof_file(fname, self.session.dof_data)
+            with open(fname, 'w') as f:
+                f.write("# ityp name R E Q H\n")
+                for ityp, spins in self.type_param_spins.items():
+                    name = self.session.fit.getAtomTypeName(ityp)
+                    vals = [s.value() for s in spins]
+                    f.write(f"{ityp} {name} {vals[0]} {vals[1]} {vals[2]} {vals[3]}\n")
             QMessageBox.information(self, "Saved", f"Saved to {fname}")
 
     def load_dofs(self):
         if self.session is None: return
-        fname, _ = QFileDialog.getOpenFileName(self, "Load DOF Selection", "", "Data Files (*.dat)")
+        fname, _ = QFileDialog.getOpenFileName(self, "Load Type Params", "", "Data Files (*.dat)")
         if fname:
-            new_data = parse_dof_file(fname)
-            if len(new_data) == self.session.nDOFs:
-                self.session.dof_data = new_data
-                for i, d in enumerate(self.session.dof_data):
-                    self.dof_spins[i].blockSignals(True)
-                    self.k_spins[i].blockSignals(True)
-                    self.dof_spins[i].setValue(d['xstart'])
-                    self.k_spins[i].setValue(d['K0'])
-                    self.dof_spins[i].blockSignals(False)
-                    self.k_spins[i].blockSignals(False)
-                self.trigger_update()
-            else:
-                QMessageBox.warning(self, "Error", "Mismatch in number of DOFs.")
+            with open(fname) as f:
+                for line in f:
+                    if line.startswith('#') or not line.strip(): continue
+                    parts = line.split()
+                    ityp = int(parts[0])
+                    if ityp in self.type_param_spins:
+                        for c in range(4):
+                            self.type_param_spins[ityp][c].blockSignals(True)
+                            self.type_param_spins[ityp][c].setValue(float(parts[2+c]))
+                            self.type_param_spins[ityp][c].blockSignals(False)
+            self.trigger_update()
 
     def run_relax(self):
         if self.session is None: return
         print("Starting relaxation..."); sys.stdout.flush()
-        for i, d in enumerate(self.session.dof_data):
-            d['xstart'] = self.dof_spins[i].value()
-            d['K0'] = self.k_spins[i].value()
-        tmp_dof = "_tmp_dofs.dat"
-        write_dof_file(tmp_dof, self.session.dof_data)
-        fit.loadDOFSelection(tmp_dof)
-        fit.getBuffs()
-
-        kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
-        fit.setGlobalParams(kMorse=kM, Lepairs=Lep)
-
-        if self.chk_user_weights.isChecked():
-            Erefs, x0s = fit.read_xyz_data(self.session.xyz_path)
-            weight_func = lambda E: fit.exp_weight_func(E, a=self.spin_w_a.value(), alpha=self.spin_w_alpha.value())
-            weights0, _ = fit.split_and_weight_curves(Erefs, x0s,
-                n_before_min=self.spin_n_before.value(),
-                weight_func=weight_func, EminMin=self.spin_emin_min.value())
-            fit.setWeights(weights0)
-
-        nstep = self.spin_nstep.value()
-        fit.run(iparallel=0, ialg=1, nstep=nstep, Fmax=1e-8, dt=0.05, damping=0.0, max_step=0.1, bClamp=True)
-        fit.getBuffs()
-
-        vals = np.array(fit.DOFs)
-        for i in range(self.session.nDOFs):
-            self.dof_spins[i].blockSignals(True)
-            self.dof_spins[i].setValue(float(vals[i]))
-            self.dof_spins[i].blockSignals(False)
-
-        print("Relaxation complete."); sys.stdout.flush()
-        self.do_evaluate_and_plot()
+        # TODO: Relaxation currently uses DOF-based optimization; needs adaptation for type-based params
+        QMessageBox.information(self, "TODO", "Relaxation not yet adapted for type-based parameters.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Interactive H-bond fitting with pyqtgraph')
     parser.add_argument('--data-dir', type=str, default='/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/', help='Directory with XYZ scan files')
-    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_Morse.dat', help='DOF selection file')
+    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_MorseSR.dat', help='DOF selection file')
     parser.add_argument('--xyz', type=str, default=None, help='Direct XYZ path (skip sub-system selection)')
     parser.add_argument('--show', type=int, default=1, help='1=show window (default), 0=headless auto-close after 3s')
     args = parser.parse_args()

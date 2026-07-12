@@ -154,32 +154,6 @@ def extract_min_curves(angles, distances, G):
         rmin[valid] = distances[idx[valid]]
     return rmin, emin
 
-
-# ─── XYZ fragment parsing ───
-
-def parse_first_fragment(xyz_path, fit_module, tmp_path='/tmp/_fitreq_sample0.xyz'):
-    """Export sample 0 from C++ and parse first-fragment atoms + epairs.
-    fit_module: the pyBall.FitREQ module (passed in to avoid hard dependency).
-    Returns list of (name, x, y, z, is_epair) for atoms in fragment 0."""
-    fit_module.exportSampleToXYZ(0, tmp_path)
-    atoms = []
-    with open(tmp_path) as f:
-        lines = f.readlines()
-    i = 0
-    natoms = int(lines[i].strip()); i += 1
-    header = lines[i].strip(); i += 1
-    m = re.search(r'n0\s+(\d+)', header)
-    n0 = int(m.group(1)) if m else natoms
-    for j in range(natoms):
-        parts = lines[i + j].split()
-        name = parts[0]
-        x, y, z = float(parts[1]), float(parts[2]), float(parts[3])
-        is_epair = len(parts) > 5
-        if j < n0:
-            atoms.append((name, x, y, z, is_epair))
-    return atoms
-
-
 # ─── DOF file parsing ───
 
 def parse_dof_file(fname):
@@ -266,6 +240,7 @@ class FitReqSession:
             self.fit.setVerbosity(0, PrintDOFs=0, PrintfDOFs=0, PrintBeforReg=0, PrintAfterReg=0)
             self.fit.setup(imodel=2, EvalJ=1, WriteJ=1, Regularize=1, Epairs=1)
             self.fit.setGlobalParams(kMorse=1.7, Lepairs=0.9)
+            self.fit.setFilter(EmodelCut=10.0, EmodelCutStart=5.0, ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
             self.fit.loadTypes()
             FitReqSession._initialized = True
 
@@ -275,8 +250,13 @@ class FitReqSession:
         self.xyz_path = xyz_path
         self.fit.loadDOFSelection(fname=self.dof_file)
         self.fit.loadXYZ(xyz_path, bAddEpairs=True)
+        self.fit.reallocAposPersist()  # allocate persistent position buffer
         self.fit.getBuffs()
-        self._hb_backup = None
+
+        # Read which atom types are actually present in the samples
+        self.types_present = self.fit.getTypesPresent()
+        self.present_type_indices = np.nonzero(self.types_present > 0)[0]
+        self.present_type_names = [self.fit.getAtomTypeName(i) for i in self.present_type_indices]
 
         self.dof_names = self.fit.loadDOFnames(self.dof_file)
         self.nDOFs = len(self.dof_names)
@@ -287,22 +267,44 @@ class FitReqSession:
         self.Gref, self.angles, self.distances, self.seq, self.Erefs_raw = result
         self.GRS, _ = shift_grid(self.Gref)
 
-    def evaluate(self, dof_values, kMorse, Lepairs, bIgnoreHb=False):
+    def get_present_types(self):
+        """Return list of (ityp, name, count, [R,E,Q,H]) for types present in samples."""
+        result = []
+        tr = self.fit.typeREQs  # shape (ntype, 4)
+        for ityp in self.present_type_indices:
+            name = self.fit.getAtomTypeName(ityp)
+            count = int(self.types_present[ityp])
+            reqh = tr[ityp].copy()
+            result.append({'ityp': int(ityp), 'name': name, 'count': count, 'REQH': reqh})
+        return result
+
+    def evaluate(self, type_params, kMorse, Lepairs):
+        """Evaluate energies with given type parameters.
+        type_params: dict mapping ityp -> [R, E, Q, H] array of 4 values.
+        Writes directly to typeREQs, bypasses DOF mapping."""
         self.fit.setGlobalParams(kMorse=kMorse, Lepairs=Lepairs)
-        dof_arr = np.asarray(dof_values, dtype=np.float64)
-        self.fit.DOFs[:self.nDOFs] = dof_arr
-        if self.fit.typeREQs is not None:
-            ptr = self.fit.typeREQs.ctypes.data_as(self.fit.c_double_p)
-            tr = np.ctypeslib.as_array(ptr, shape=(self.fit.ntype * 4,)).reshape(self.fit.ntype, 4)
-            if not hasattr(self, '_hb_backup'):
-                self._hb_backup = tr[:, 3].copy()
-            if bIgnoreHb:
-                tr[:, 3] = 0.0
-            else:
-                tr[:, 3] = self._hb_backup
-        _, Es, _ = self.fit.getEs(bOmp=False, bDOFtoTypes=True, bEs=True, bFs=False)
+        tr = self.fit.typeREQs  # direct ctypes view, shape (ntype, 4)
+        for ityp, vals in type_params.items():
+            tr[ityp] = vals
+        _, Es, _ = self.fit.getEs(bOmp=False, bDOFtoTypes=False, bEs=True, bFs=False)
         Gm = np.full_like(self.Gref, np.nan)
         nmap = min(len(Es), len(self.seq))
         seq = self.seq[:nmap]
         Gm[seq[:, 0], seq[:, 1]] = Es[:nmap]
         return Gm
+
+    def get_sample_layout(self, isamp=0):
+        """Return static layout for sample isamp via C++ getSampleLayout.
+        Returns dict with keys: pos, host, atype, dirs, bs, n0, nep, natoms."""
+        nm = int(self.fit.getIBuff("natoms_max", (1,))[0])
+        return self.fit.getSampleLayout(isamp, natoms=nm, nep_max=nm)
+
+    def get_apos_persist(self):
+        """Return persistent apos buffer [nbatch, natoms_max, 3] from C++.
+        Filled by fillTempArrays during getEs."""
+        nm = int(self.fit.getIBuff("natoms_max", (1,))[0])
+        return self.fit.getBuff("apos_persist", (self.fit.nbatch, nm, 3))
+
+    def get_atom_type_names(self):
+        """Return list of atom type names for all ntype types."""
+        return [self.fit.getAtomTypeName(i) for i in range(self.fit.ntype)]

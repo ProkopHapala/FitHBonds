@@ -1,6 +1,6 @@
 #from nt import write
 import numpy as np
-from   ctypes import c_int, c_double, c_bool, c_float, c_char_p, c_bool, c_void_p, c_char_p
+from   ctypes import c_int, c_double, c_bool, c_float, c_char_p, c_bool, c_void_p, c_char_p, byref
 import ctypes
 import os
 import sys
@@ -74,6 +74,71 @@ lib.setGlobalParams.argtypes  = [c_double, c_double]
 lib.setGlobalParams.restype   =  None
 def setGlobalParams(kMorse=1.6, Lepairs=0.5):
     return lib.setGlobalParams(kMorse, Lepairs)
+
+# void getSampleLayout(int isamp, double* pos, int* host, int* atype, double* dirs, int* bs, int* n0, int* nep, int* natoms)
+lib.getSampleLayout.argtypes  = [c_int, c_double_p, c_int_p, c_int_p, c_double_p, c_int_p, c_int_p, c_int_p, c_int_p]
+lib.getSampleLayout.restype   = None
+def getSampleLayout(isamp, natoms, nep_max=32):
+    pos  = np.zeros(natoms*3, dtype=np.float64)
+    host = np.full(natoms, -1, dtype=np.int32)  # init to -1 to identify untouched
+    atype= np.zeros(natoms, dtype=np.int32)
+    dirs = np.zeros(nep_max*3, dtype=np.float64)
+    bs   = np.zeros(nep_max*2, dtype=np.int32)
+    n0   = c_int(0)
+    nep  = c_int(0)
+    nat  = c_int(0)
+    lib.getSampleLayout(isamp,
+        pos.ctypes.data_as(c_double_p),
+        host.ctypes.data_as(c_int_p),
+        atype.ctypes.data_as(c_int_p),
+        dirs.ctypes.data_as(c_double_p),
+        bs.ctypes.data_as(c_int_p),
+        byref(n0), byref(nep), byref(nat))
+    n0_val = n0.value
+    nep_val = nep.value
+    nat_val = nat.value
+    return {
+        'pos': pos[:nat_val*3].reshape(nat_val, 3),
+        'host': host[:nat_val],
+        'atype': atype[:nat_val],
+        'dirs': dirs[:nep_val*3].reshape(nep_val, 3) if nep_val>0 else np.zeros((0,3)),
+        'bs': bs[:nep_val*2].reshape(nep_val, 2) if nep_val>0 else np.zeros((0,2), dtype=np.int32),
+        'n0': n0_val,
+        'nep': nep_val,
+        'natoms': nat_val,
+    }
+
+# const char* getAtomTypeName(int ityp)
+lib.getAtomTypeName.argtypes  = [c_int]
+lib.getAtomTypeName.restype   = c_char_p
+def getAtomTypeName(ityp):
+    name = lib.getAtomTypeName(ityp)
+    return name.decode('utf-8') if name else ""
+
+# void updateAllEpairPositions(int i0, int i1)
+lib.updateAllEpairPositions.argtypes  = [c_int, c_int]
+lib.updateAllEpairPositions.restype   = None
+def updateAllEpairPositions(i0=0, i1=-1):
+    if i1 < 0: i1 = nbatch
+    return lib.updateAllEpairPositions(i0, i1)
+
+# void reallocAposPersist()
+lib.reallocAposPersist.argtypes  = []
+lib.reallocAposPersist.restype   = None
+def reallocAposPersist():
+    # C++ allocates apos_persist and sets natoms_max.
+    # Call getBuffs() afterwards to register the new buffers.
+    lib.reallocAposPersist()
+
+# int getTypesPresent( int* out )
+lib.getTypesPresent.argtypes  = [c_int_p]
+lib.getTypesPresent.restype   = c_int
+def getTypesPresent():
+    n = lib.getTypesPresent(None)
+    if n <= 0: return np.zeros(0, dtype=np.int32)
+    arr = np.zeros(n, dtype=np.int32)
+    lib.getTypesPresent(arr.ctypes.data_as(c_int_p))
+    return arr
 
 # void setup( int imodel, int EvalJ, int WriteJ, int CheckRepulsion, int Regularize, int AddRegError, int Epairs, int BroadcastFDOFs, int UdateDOFbounds, int EvalOnlyCorrections, int useTypeQ){
 lib.setup.argtypes  = [c_int,c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int, c_int]
@@ -308,17 +373,20 @@ def getBuffs( ):
     vDOFs         = getBuff ( "vDOFs",  (nDOFs,)  ) 
     fDOFbounds    = getBuff ( "fDOFbounds", (nDOFs,2)  ) 
     global typeREQs,  typeREQsMin,   typeREQsMax
-    typeREQs      = getBuff ( "typeREQs",    (ntype,) )
-    typeREQsMin   = getBuff ( "typeREQsMin", (ntype,) )
-    typeREQsMax   = getBuff ( "typeREQsMax", (ntype,) )
+    typeREQs      = getBuff ( "typeREQs",    (ntype, 4) )
+    typeREQsMin   = getBuff ( "typeREQsMin", (ntype, 4) )
+    typeREQsMax   = getBuff ( "typeREQsMax", (ntype, 4) )
     global typeREQs0, typeREQs0_low, typeREQs0_high
-    typeREQs0     = getBuff ( "typeREQs0",   (ntype,) )
-    typeREQs0_low = getBuff ( "typeREQs0_low",   (ntype,) )
-    typeREQs0_high= getBuff ( "typeREQs0_high",  (ntype,) )
+    typeREQs0     = getBuff ( "typeREQs0",   (ntype, 4) )
+    typeREQs0_low = getBuff ( "typeREQs0_low",   (ntype, 4) )
+    typeREQs0_high= getBuff ( "typeREQs0_high",  (ntype, 4) )
     global typeKreg,  typeKreg_low,  typeKreg_high
-    typeKreg      = getBuff ( "typeKreg",    (ntype,) )
-    typeKreg_low  = getBuff ( "typeKreg_low", (ntype,) )
-    typeKreg_high = getBuff ( "typeKreg_high", (ntype,) )
+    typeKreg      = getBuff ( "typeKreg",    (ntype, 4) )
+    typeKreg_low  = getBuff ( "typeKreg_low", (ntype, 4) )
+    typeKreg_high = getBuff ( "typeKreg_high", (ntype, 4) )
+    global apos_persist, natoms_max
+    natoms_max = getIBuff("natoms_max", (1,))
+    apos_persist = getBuff("apos_persist", (nbatch, natoms_max[0], 3)) if natoms_max is not None and natoms_max[0]>0 else None
     if bWeightsSet:
         global weights
         weights = getBuff ( "weights",    (nbatch,) )

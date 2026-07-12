@@ -279,10 +279,18 @@ class FitREQ { public:
 
     std::vector<Atoms*> samples;    // ToDo: would be more convenient to store Atoms* rather than Atoms
 
+    // Persistent atom positions after fillTempArrays (for Python to read)
+    // Allocated as [nbatch * natoms_max * 3] flattened, set by reallocAposPersist
+    double* apos_persist = 0;
+    int    natoms_max    = 0;   // max natoms across all samples
+    bool   bPersistApos  = false; // if true, fillTempArrays writes to apos_persist
+
     void clearSamples(){
         for(int i=0; i<samples.size(); i++){ delete samples[i]; }
         samples.clear();
         nbatch = 0;
+        _dealloc( apos_persist );
+        natoms_max = 0;
     }
 
     MM::BuilderBase builder;
@@ -294,6 +302,21 @@ class FitREQ { public:
 // =================================
 // =========== Functions ===========
 // =================================
+
+/**
+ * @brief Allocate persistent apos buffer for all samples.
+ * Call after loadXYZ (when samples.size() is known).
+ * Finds max natoms across all samples and allocates [nbatch * natoms_max * 3].
+ */
+void reallocAposPersist(){
+    natoms_max = 0;
+    for(int i=0; i<samples.size(); i++){
+        if(samples[i]->natoms > natoms_max) natoms_max = samples[i]->natoms;
+    }
+    int n = samples.size() * natoms_max * 3;
+    _realloc0( apos_persist, n, 0.0 );
+    bPersistApos = true;
+}
 
 /**
  * @brief Reallocates the DOFs (degrees of freedom) array to the given size. affects the size of the fDOFs and vDOFs arrays as well.
@@ -1173,6 +1196,15 @@ double evalSample( int isamp, const Atoms* atoms, double wi, Quat4d* fREQs ) con
     alignas(32) double Qs  [atoms->natoms];
     alignas(32) Vec3d  apos[atoms->natoms];   // atomic positions
     fillTempArrays( atoms, apos, Qs );
+    // Persist positions for Python to read
+    if( bPersistApos && apos_persist ){
+        double* dst = apos_persist + isamp * natoms_max * 3;
+        for(int i=0; i<atoms->natoms; i++){
+            dst[i*3  ] = apos[i].x;
+            dst[i*3+1] = apos[i].y;
+            dst[i*3+2] = apos[i].z;
+        }
+    }
     int     nj = atoms->n0;
     int     j0 = 0; 
     int     ni = atoms->natoms - atoms->n0;
@@ -2754,7 +2786,7 @@ void writeSampleToFile(FILE* fout, int iSample, const char* commentRest, bool bO
     // Use raw atoms data to avoid dependency on typToREQ/DOFs during early loadXYZ phase
     AddedData* ad = (AddedData*)atoms->userData;
     if(ad){ ad->fill_host(); }
-    printf("writeSampleToFile(iSample=%d): natoms=%d n0=%d nep=%d\n", iSample, atoms->natoms, atoms->n0, ad?ad->nep:-1);
+    //printf("writeSampleToFile(iSample=%d): natoms=%d n0=%d nep=%d\n", iSample, atoms->natoms, atoms->n0, ad?ad->nep:-1);
     int ndummy=0; for(int i=0;i<atoms->natoms;i++){ if(ad && ad->host && ad->host[i]>=0) ndummy++; }
     //printf("  host-detected dummy count: %d\n", ndummy);
     std::string aname;
@@ -2812,6 +2844,82 @@ void printDOFregularization(){
         const Vec3d& regK = DOFregK[i];
         //printf("[%2i] %8s.%c(%8.3f) limits( %10.2e %10.2e ) reg: x(%10.2e,%10.2e,%10.2e ) K(%10.2e,%10.2e,%10.2e )\n",   i, params->atypes[rt.x].name, "REQH"[rt.y],  DOFs[i], lim.x, lim.y,   regX.x, regX.y, regX.z,      regK.x, regK.y, regK.z        );
         printf("DOF: %2i %-8s %c x: %10.3f limits( %10.2e %10.2e ) reg: x( %10.3f %10.3f %10.3f ) K( %10.3f %10.3f %10.3f ) invMass: %10.3f\n",   i, params->atypes[rt.x].name, "REQH"[rt.y],  DOFs[i], lim.x, lim.y,   regX.x, regX.y, regX.z,      regK.x, regK.y, regK.z , DOFinvMass[i] );
+    }
+}
+
+/**
+ * @brief Copy static layout data for sample isamp into Python-provided buffers.
+ * Cold path — call once on system load.
+ * @param isamp Sample index
+ * @param pos_out[natoms*3] — atom positions (x,y,z interleaved)
+ * @param host_out[natoms] — host atom index (-1 for core atoms)
+ * @param atype_out[natoms] — atom type index
+ * @param dirs_out[nep*3] — normalized epair direction vectors (interleaved)
+ * @param bs_out[nep*2] — (host_idx, epair_idx) bonds
+ * @param n0_out — number of core atoms in fragment 0
+ * @param nep_out — number of epairs
+ */
+void getSampleLayout( int isamp, double* pos_out, int* host_out, int* atype_out,
+                      double* dirs_out, int* bs_out, int* n0_out, int* nep_out, int* natoms_out ){
+    if(isamp<0 || isamp>=samples.size()) return;
+    Atoms* atoms = samples[isamp];
+    AddedData* ad = (AddedData*)atoms->userData;
+    *n0_out = atoms->n0;
+    *nep_out = ad ? ad->nep : 0;
+    *natoms_out = atoms->natoms;
+    for(int i=0; i<atoms->natoms; i++){
+        pos_out[i*3  ] = atoms->apos[i].x;
+        pos_out[i*3+1] = atoms->apos[i].y;
+        pos_out[i*3+2] = atoms->apos[i].z;
+        host_out[i] = (ad && ad->host) ? ad->host[i] : -1;
+        atype_out[i] = atoms->atypes[i];
+    }
+    if(ad && dirs_out && bs_out){
+        for(int j=0; j<ad->nep; j++){
+            dirs_out[j*3  ] = ad->dirs[j].x;
+            dirs_out[j*3+1] = ad->dirs[j].y;
+            dirs_out[j*3+2] = ad->dirs[j].z;
+            bs_out[j*2  ] = ad->bs[j].x;
+            bs_out[j*2+1] = ad->bs[j].y;
+        }
+    }
+}
+
+/**
+ * @brief Recompute epair positions for a range of samples [i0, i1) using current Lepairs.
+ * Does NOT evaluate energies — pure geometry only.
+ * Writes into apos_persist buffer (must call reallocAposPersist first).
+ * @param i0 First sample index (inclusive)
+ * @param i1 Last sample index (exclusive)
+ */
+const char* getAtomTypeName( int ityp ){
+    if(ityp<0 || ityp>=params->atomTypeNames.size()) return "";
+    return params->atomTypeNames[ityp].c_str();
+}
+
+void updateAllEpairPositions( int i0, int i1 ){
+    if(!bPersistApos || !apos_persist) return;
+    for(int isamp=i0; isamp<i1 && isamp<samples.size(); isamp++){
+        Atoms* atoms = samples[isamp];
+        AddedData* ad = (AddedData*)atoms->userData;
+        if(!ad) continue;
+        double* dst = apos_persist + isamp * natoms_max * 3;
+        // Copy core positions
+        for(int i=0; i<atoms->natoms; i++){
+            dst[i*3  ] = atoms->apos[i].x;
+            dst[i*3+1] = atoms->apos[i].y;
+            dst[i*3+2] = atoms->apos[i].z;
+        }
+        // Reposition epairs
+        for(int j=0; j<ad->nep; j++){
+            int iX = ad->bs[j].x;
+            int iE = ad->bs[j].y;
+            double lep = Lepairs;
+            if(bEpairDistByType){ lep = typeREQs[atoms->atypes[iE]].w; }
+            dst[iE*3  ] = dst[iX*3  ] + ad->dirs[j].x * lep;
+            dst[iE*3+1] = dst[iX*3+1] + ad->dirs[j].y * lep;
+            dst[iE*3+2] = dst[iX*3+2] + ad->dirs[j].z * lep;
+        }
     }
 }
 

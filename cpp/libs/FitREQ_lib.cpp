@@ -84,6 +84,29 @@ void setGlobalParams( double kMorse, double Lepairs ){
     W.Lepairs  = Lepairs;
 }
 
+void getSampleLayout( int isamp, double* pos_out, int* host_out, int* atype_out,
+                      double* dirs_out, int* bs_out, int* n0_out, int* nep_out, int* natoms_out ){
+    W.getSampleLayout( isamp, pos_out, host_out, atype_out, dirs_out, bs_out, n0_out, nep_out, natoms_out );
+}
+
+const char* getAtomTypeName( int ityp ){
+    return W.getAtomTypeName( ityp );
+}
+
+void updateAllEpairPositions( int i0, int i1 ){
+    W.updateAllEpairPositions( i0, i1 );
+}
+
+void reallocAposPersist(){
+    W.reallocAposPersist();
+}
+
+int getTypesPresent( int* out ){
+    int n = W.typesPresent.size();
+    if(out){ for(int i=0; i<n; i++){ out[i] = W.typesPresent[i]; } }
+    return n;
+}
+
 //bool bListOverRepulsive    = true;   // Should we list overrepulsive samples? 
 //bool bSaveOverRepulsive    = false;  // Should we save overrepulsive samples to .xyz file?
 //bool bPrintOverRepulsive   = true;   // Should we print overrepulsive samples? 
@@ -303,6 +326,13 @@ void init_buffers(){
 
     if(W.weights)buffers.insert( { "weights", (double*)W.weights  } );
 
+    // Persistent atom positions buffer [nbatch * natoms_max * 3]
+    if(W.apos_persist) buffers.insert( { "apos_persist", (double*)W.apos_persist } );
+    // Expose natoms_max and nbatch as ibuffer for Python to compute shape
+    ibuffers.insert( { "natoms_max", &W.natoms_max } );
+
+    // Expose typesPresent as ibuffer (size = ntype, value = atom count per type)
+    if(W.typesPresent.size() > 0) ibuffers.insert( { "typesPresent", (int*)W.typesPresent.data() } );
     //ibuffers.insert( { "vDOFs", (double*)W.fDOFs } );
     //printBuffNames();
 }
