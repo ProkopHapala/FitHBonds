@@ -213,6 +213,13 @@ def setEpairBasis(ibasis, npow=2):
     """Select epair basis type (0=R4blobLorentz,1=polyExp,2=polyGauss,3=smoothstep,4=fcLorentz) and power."""
     lib.setEpairBasis(ibasis, npow)
 
+# void setEpairPowScheme(int scheme)
+lib.setEpairPowScheme.argtypes = [c_int]
+lib.setEpairPowScheme.restype = None
+def setEpairPowScheme(scheme=0):
+    """Set power iteration scheme: 0=sequential (2,3,4,5...), 1=doubling (2,4,8,16...)."""
+    lib.setEpairPowScheme(scheme)
+
 # void setLinearEpairCutoff(double rc)
 lib.setLinearEpairCutoff.argtypes = [c_double]
 lib.setLinearEpairCutoff.restype = None

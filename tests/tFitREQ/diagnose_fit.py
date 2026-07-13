@@ -35,6 +35,7 @@ def main():
     ap.add_argument('--basis', default='polyGauss', choices=['polyExp','polyGauss','smoothstep'])
     ap.add_argument('--npow', type=int, default=2)
     ap.add_argument('--rc', type=float, default=4.0)
+    ap.add_argument('--pow-doubling', action='store_true', help='Use doubling powers 2,4,8,16... instead of sequential 2,3,4,5...')
     ap.add_argument('--kMorse', type=float, default=1.7)
     ap.add_argument('--Lepairs', type=float, default=1.5)
     ap.add_argument('--xyz', default=None, help='Specific XYZ file (default: first in data dir)')
@@ -64,6 +65,7 @@ def main():
     basis_map = {'polyExp': 1, 'polyGauss': 2, 'smoothstep': 3}
     ibasis = basis_map[args.basis]
     fit.setEpairBasis(ibasis, args.npow)
+    fit.setEpairPowScheme(1 if args.pow_doubling else 0)
     fit.setLinearEpairCutoff(args.rc)
     fit.setGlobalParams(kMorse=args.kMorse, Lepairs=args.Lepairs)
 

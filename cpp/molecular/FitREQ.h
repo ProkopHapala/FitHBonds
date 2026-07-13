@@ -326,6 +326,7 @@ class FitREQ { public:
     double linearEpairCutoff = 3.0;   ///< Rc: cutoff radius for polynomial basis. Beyond Rc, φ=0 (compact support).
     int epairBasisType = 1;  ///< Sign selects basis class: >0 = linear polynomial (1=polyExp, 2=polyGauss, 3=smoothstep), <0 = nonlinear width-dependent (-1=gauss, -2=exp, -3=fcLorentz)
     int epairBasisPow  = 2;  ///< Linear: number of basis functions (powers 2..npow+1). Nonlinear: unused (single function).
+    int epairPowScheme = 0;  ///< Power iteration: 0=sequential (fp*=f → 2,3,4,5...), 1=doubling (fp*=fp → 2,4,8,16...)
     
 
     // check pairwise repulsion betwee atoms within one sample
@@ -2076,7 +2077,8 @@ inline double getEpairSR( double r, const double* coefs, double H, double* dEdco
             default: { for(int p=0;p<npow;p++) dEdcoef[p]=0.0; return 0.0; }
         }
         double E = 0.0;
-        for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=f; }
+        if(epairPowScheme){  for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=fp; } } // f^(2^n)
+        else              {  for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=f;  } } // f^n
         return E;
     } else {
         // --- Nonlinear basis: width w = coefs[0], amplitude H ---

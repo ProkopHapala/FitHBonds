@@ -255,6 +255,10 @@ class FitReqGUI(QMainWindow):
         self.spin_epair_npow = QSpinBox(); self.spin_epair_npow.setRange(1, 4); self.spin_epair_npow.setValue(2)
         layout.addRow("n_pow:", self.spin_epair_npow)
 
+        self.chk_epair_pow_doubling = QCheckBox("Doubling powers (2,4,8,16...)")
+        self.chk_epair_pow_doubling.setChecked(False)
+        layout.addRow(self.chk_epair_pow_doubling)
+
         self.spin_epair_prior = QDoubleSpinBox(); self.spin_epair_prior.setRange(0, 100); self.spin_epair_prior.setSingleStep(0.001); self.spin_epair_prior.setDecimals(4); self.spin_epair_prior.setValue(0.01)
         layout.addRow("L2 prior:", self.spin_epair_prior)
 
@@ -281,9 +285,11 @@ class FitReqGUI(QMainWindow):
         self.combo_epair_basis.currentIndexChanged.connect(self.update_epair_plots)
         self.spin_epair_rc.valueChanged.connect(self.update_epair_plots)
         self.spin_epair_npow.valueChanged.connect(self.update_epair_plots)
+        self.chk_epair_pow_doubling.stateChanged.connect(self.update_epair_plots)
         self.combo_epair_basis.currentIndexChanged.connect(self._on_epair_basis_changed)
         self.spin_epair_rc.valueChanged.connect(self._on_epair_basis_changed)
         self.spin_epair_npow.valueChanged.connect(self._on_epair_basis_changed)
+        self.chk_epair_pow_doubling.stateChanged.connect(self._on_epair_basis_changed)
 
         # ── Type params (populated after session loads)
         layout.addRow(QLabel("<b>Type Parameters</b>"))
@@ -710,10 +716,11 @@ class FitReqGUI(QMainWindow):
             self.plot_emin.setYRange(self.ref_e_min, self.ref_e_max)
         self.plot_emin.setLabel('left', f'E [{unit}]')
 
-    def _eval_epair_basis(self, r, idx, rc, npow, w=0.3):
+    def _eval_epair_basis(self, r, idx, rc, npow, w=0.3, pow_doubling=False):
         """Evaluate basis functions at r for the given dropdown index.
         Returns array (len(r), npow) for linear, (len(r), 1) for nonlinear.
-        Powers start from 2 for C1 continuity at Rc."""
+        Powers start from 2 for C1 continuity at Rc.
+        If pow_doubling: powers are 2,4,8,16... instead of 2,3,4,5..."""
         r = np.atleast_1d(r).astype(float)
         # Map dropdown index to epairBasisType: 0-2 → 1-3 (linear), 3-5 → -1 to -3 (nonlinear)
         ibasis = idx + 1 if idx < 3 else idx - 4
@@ -721,7 +728,7 @@ class FitReqGUI(QMainWindow):
             # Linear polynomial basis
             phi = np.zeros((len(r), npow))
             for p in range(npow):
-                pw = p + 2  # power 2..npow+1
+                pw = (2 << p) if pow_doubling else (p + 2)  # doubling: 2,4,8,16... | sequential: 2,3,4,5...
                 if ibasis == 1:   phi[:, p] = epair_poly_exp(r, rc, pw)
                 elif ibasis == 2: phi[:, p] = epair_poly_gauss(r, rc, pw)
                 elif ibasis == 3: phi[:, p] = epair_smoothstep_pow(r, rc, pw)
@@ -746,15 +753,20 @@ class FitReqGUI(QMainWindow):
         r = np.linspace(0.01, rc * 1.2, 200)
         ibasis = idx + 1 if idx < 3 else idx - 4  # epairBasisType
         is_linear = ibasis > 0
+        pow_doubling = self.chk_epair_pow_doubling.isChecked()
 
         # ── Basis functions plot
         self.plot_epair_basis.clear()
         colors = ['b', 'r', 'g', 'm']
         w_default = 0.5  # default width for nonlinear basis plot
-        phi = self._eval_epair_basis(r, idx, rc, npow, w=w_default)
+        phi = self._eval_epair_basis(r, idx, rc, npow, w=w_default, pow_doubling=pow_doubling)
         n_func = phi.shape[1]
         for p in range(n_func):
-            label = f'p={p+2}' if is_linear else f'φ(r), w={w_default}'
+            if is_linear:
+                pw = (2 << p) if pow_doubling else (p + 2)
+                label = f'p={pw}'
+            else:
+                label = f'φ(r), w={w_default}'
             self.plot_epair_basis.plot(r, phi[:, p], pen=pg.mkPen(colors[p % 4], width=1.5),
                 name=label)
         self.plot_epair_basis.setLabel('bottom', 'r [Å]')
@@ -792,6 +804,7 @@ class FitReqGUI(QMainWindow):
         rc = self.spin_epair_rc.value()
         npow = self.spin_epair_npow.value()
         fit.setEpairBasis(epairBasisType, npow)
+        fit.setEpairPowScheme(1 if self.chk_epair_pow_doubling.isChecked() else 0)
         fit.setLinearEpairCutoff(rc)
 
     def _on_epair_basis_changed(self):

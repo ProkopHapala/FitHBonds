@@ -195,6 +195,11 @@ void setEpairBasis(int ibasis, int npow){
     W.epairBasisPow  = npow;
 }
 
+/// @brief Set epair power iteration scheme: 0=sequential (powers 2,3,4,5...), 1=doubling (powers 2,4,8,16...)
+void setEpairPowScheme(int scheme){
+    W.epairPowScheme = scheme;
+}
+
 /// @brief Set cutoff distance Rc for linear epair basis functions
 void setLinearEpairCutoff(double rc){
     W.linearEpairCutoff = rc;
