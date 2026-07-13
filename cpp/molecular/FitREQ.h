@@ -1131,8 +1131,19 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
 }
 
 // ════════════════════════════════════════════════════════════════
-// Epair basis function structs (for linear least-squares fitting)
+// Epair basis function structs (DEPRECATED — kept for reference only)
 // ════════════════════════════════════════════════════════════════
+/// WARNING: These structs are NOT used by the fitting pipeline anymore.
+/// They were replaced by getEpairSR() as the single source of truth for
+/// basis function evaluation. Both evalSampleCorrectionPhi() and the model
+/// energy functions (evalExampleDerivs_*_SR) now call getEpairSR() directly.
+///
+/// The structs are kept here for documentation and potential future testing.
+/// Historically, having two implementations (structs for fitting + getEpairSR
+/// for model evaluation) caused a subtle bug: the structs started at power 1
+/// (fp=f) while getEpairSR started at power 2 (fp=f*f), causing the fit to
+/// optimize different basis functions than the model used.
+///
 /// All linear polynomial basis functions share the same iterative evaluation:
 ///   φ_0 = f²,  φ_1 = f³,  φ_2 = f⁴,  ...  φ_p = f^(p+2)
 /// where f(r) is a dimensionless envelope function with f(Rc) = 0 and f'(Rc) = 0.
@@ -1144,7 +1155,6 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
 /// - polyGauss:  f = 1 - (r/Rc)²        (quadratic decay, approximates Gaussian)
 /// - smoothstep: f = 1 - 3u² + 2u³      (Hermite smoothstep, C1 by construction)
 ///
-/// Note: R4blob = polyGauss (both use 1-(r/Rc)²), so R4blob is redundant and removed.
 /// Note: smoothstep's f is already C1, so φ_0 = f (not f²) suffices for C1 at Rc.
 ///       For polyExp and polyGauss, f itself is only C0 at Rc, so φ_0 = f² is needed.
 
@@ -1157,7 +1167,7 @@ struct Basis_EpairPolyExp{
         const double u = r/rc;
         if(u>=1.0) return;
         double f = 1.0-u;
-        double fp = f;  // start at power 2
+        double fp = f*f;  // start at power 2 (C1 at Rc, matches getEpairSR)
         for(int p=0; p<nEpair; p++){ if(p>0) fp *= f; phi[col+p] += fp; }
     }
 };
@@ -1172,7 +1182,7 @@ struct Basis_EpairPolyGauss{
         const double u = r/rc;
         if(u>=1.0) return;
         double f = 1.0-u*u;
-        double fp = f;  // start at power 2
+        double fp = f*f;  // start at power 2 (C1 at Rc, matches getEpairSR)
         for(int p=0; p<nEpair; p++){ if(p>0) fp *= f; phi[col+p] += fp; }
     }
 };
@@ -1213,29 +1223,35 @@ bool isLinearEpairBasis()const{ return epairBasisType > 0; }
 // ════════════════════════════════════════════════════════════════
 /// The linear fitting pipeline works as follows:
 ///
-/// 1. **buildPairFits()** — scans all samples to discover which (epairType, atomType)
-///    pairs actually appear in epair–atom interactions. Each unique pair gets a
-///    contiguous block of `getNEpair()` columns in the design matrix. The mapping is
-///    symmetric: pairFits[te*ntype+ta] == pairFits[ta*ntype+te] (same column block),
-///    because the epair correction E(r) depends only on the distance, not on which
-///    fragment the epair belongs to.
+/// 1. **buildPairFits()** — scans all samples to discover which epair types are
+///    present. Each unique epair type gets `getNEpair()` columns (= npow for linear
+///    basis). The mapping is stored in pairFits[te*ntype+te] (diagonal, per-type).
+///    This matches the model: getEpairSR uses one coefficient set per epair type,
+///    regardless of which atom type it interacts with.
 ///
-/// 2. **evalSampleBaseAtoms()** — computes the baseline Morse+Coulomb energy using
-///    only real atoms (skipping epairs). This is E_base = Σ_{i∈real, j∈real} E_Morse(i,j).
-///    The residual target for linear fitting is b = E_ref - E_base, which represents
-///    the portion of the reference energy that the epair corrections must account for.
+/// 2. **evalSampleBaseAtoms()** — computes the baseline cross-fragment energy:
+///    E_base = Σ_{real-real} E_Morse + Σ_{epair-real} E_Coulomb.
+///    Morse is only for real-real pairs; Coulomb is for all non-epair-epair pairs.
+///    Uses fillTempArrays() for charges and positions, matching evalSample() exactly.
+///    The residual target for linear fitting is b = E_ref - E_base.
 ///
-/// 3. **evalSampleCorrectionPhi()** — evaluates the basis vector φ[npar] for one sample.
+/// 3. **evalSampleCorrectionPhi()** — evaluates the basis vector φ[npar] for one sample
+///    by calling getEpairSR() with zero coefficients to extract basis values φ_p(r).
 ///    Only epair–atom cross-fragment pairs contribute (bEpi ≠ bEpj); atom–atom and
-///    epair–epair pairs are skipped. Each (te, ta) pair writes its φ values into
-///    the appropriate column block of the flat φ array.
+///    epair–epair pairs are skipped. Basis values from all atom types are accumulated
+///    into the same epair-type column block, so the fit solves for per-type coefficients
+///    that directly match the model's parameter structure.
 ///
 /// 4. **buildNormalEqs()** — streams over all samples, accumulating A^T W A and A^T W b
 ///    without ever forming the full design matrix A. This is memory-efficient: O(npar²)
 ///    storage instead of O(nsamp × npar). Weights from weights[] downweight samples
 ///    with high model energy (over-repulsive configurations).
+///
+/// **Consistency guarantee:** With the above design, Emodel = Ebase + φ^T x holds
+/// to machine precision (~1e-15), as verified by verify_consistency.py.
 
-/// @brief Scan all samples and assign contiguous epair correction column offsets per (epairType, atomType) pair
+/// @brief Scan all samples and assign contiguous epair correction column offsets per epair type (not per pair)
+/// Each epair type gets getNEpair() columns. This matches the model: getEpairSR uses one set of coefficients per epair type.
 void buildPairFits(){
     pairFits.assign(ntype*ntype, PairFit{});
     nPairCols = 0;
@@ -1244,52 +1260,60 @@ void buildPairFits(){
         for(int i=0; i<atoms->natoms; i++){
             if(adata->host[i]<0) continue;
             const int te = atoms->atypes[i];
-            for(int j=0; j<atoms->natoms; j++){
-                if(adata->host[j]>=0) continue;
-                const int ta = atoms->atypes[j];
-                PairFit& fit = pairFits[te*ntype + ta];
-                if(fit.epairCol>=0) continue;
-                fit.epairCol = nPairCols;
-                pairFits[ta*ntype + te] = fit;
-                nPairCols += getNEpair();
-            }
+            PairFit& fit = pairFits[te*ntype + te]; // use te*ntype+te as storage for per-type mapping
+            if(fit.epairCol>=0) continue;
+            fit.epairCol = nPairCols;
+            nPairCols += getNEpair();
         }
     }
 }
 
-/// @brief Fixed atom-only Morse+Coulomb cross-fragment energy — epairs skipped, no epair electrostatics
-/// This is the baseline subtracted from Eref to form the residual target b for linear epair fitting
+/// @brief Baseline cross-fragment energy = real-real Morse+Coulomb + epair-real Coulomb
+/// This is the baseline subtracted from Eref to form the residual target b for linear epair fitting.
+/// Includes epair-real Coulomb (using fillTempArrays charges) so that Emodel = Ebase + phi^T x holds exactly.
+/// Epair-epair pairs are skipped entirely (no Morse, no Coulomb, no SR correction).
 double evalSampleBaseAtoms(int isamp)const{
     const Atoms* atoms = samples[isamp];
     const AddedData* adata = (const AddedData*)atoms->userData;
     const int j0=0, nj=atoms->n0;
     const int i0=atoms->n0, ni=atoms->natoms-atoms->n0;
+    // Use fillTempArrays for charges (matches evalSample exactly, including epair charge handling)
+    alignas(32) double Qs[atoms->natoms];
+    alignas(32) Vec3d  apos[atoms->natoms];
+    fillTempArrays(atoms, apos, Qs);
     double E=0.0;
     for(int ii=0; ii<ni; ii++){
         const int i=i0+ii;
-        if(adata->host[i]>=0) continue;
+        const bool bEpi = adata->host[i]>=0;
         const Quat4d& REQi=typeREQs[atoms->atypes[i]];
         for(int jj=0; jj<nj; jj++){
             const int j=j0+jj;
-            if(adata->host[j]>=0) continue;
+            const bool bEpj = adata->host[j]>=0;
+            if(bEpi && bEpj) continue; // skip epair-epair (not in model either after fix)
             const Quat4d& REQj=typeREQs[atoms->atypes[j]];
-            const double r=(atoms->apos[j]-atoms->apos[i]).norm();
-            const double R0=REQi.x+REQj.x;
-            const double E0=REQi.y*REQj.y;
-            double H=REQi.w*REQj.w;
-            if(H>=0.0) H=0.0;
-            const double e=exp(-kMorse*(r-R0));
-            E += E0*((1.0+H)*e*e-2.0*e) + atoms->charge[i]*atoms->charge[j]*COULOMB_CONST/r;
+            const double r=(apos[j]-apos[i]).norm();
+            // Coulomb for all pairs (real-real + epair-real)
+            E += Qs[i]*Qs[j]*COULOMB_CONST/r;
+            // Morse only for real-real pairs
+            if(!bEpi && !bEpj){
+                const double R0=REQi.x+REQj.x;
+                const double E0=REQi.y*REQj.y;
+                double H=REQi.w*REQj.w;
+                if(H>=0.0) H=0.0;
+                const double e=exp(-kMorse*(r-R0));
+                E += E0*((1.0+H)*e*e-2.0*e);
+            }
         }
     }
     return E;
 }
 
 /// @brief Evaluate the epair correction basis vector phi[npar] for one sample
-/// Only epair–atom cross-fragment pairs contribute (bEpi != bEpj); atom–atom and epair–epair are skipped
-/// @tparam Basis finite-support epair basis with evalEpair(r, w, phi, col)
-template<typename Basis>
-void evalSampleCorrectionPhi(int isamp, const Basis& basis, double* phi, int npar)const{
+/// Only epair–atom cross-fragment pairs contribute (bEpi != bEpj); atom–atom and epair–epair are skipped.
+/// Uses getEpairSR() with zero coefficients to extract basis values φ_p(r) — single source of truth.
+/// Basis values from all atom types are accumulated into the same epair-type column block,
+/// so the fit solves for per-type coefficients matching the model's parameter structure.
+void evalSampleCorrectionPhi(int isamp, double* phi, int npar)const{
     const Atoms* atoms=samples[isamp];
     const AddedData* adata=(const AddedData*)atoms->userData;
     for(int k=0; k<npar; k++) phi[k]=0.0;
@@ -1298,6 +1322,8 @@ void evalSampleCorrectionPhi(int isamp, const Basis& basis, double* phi, int npa
     fillTempArrays(atoms, apos, Qs);
     const int j0=0, nj=atoms->n0;
     const int i0=atoms->n0, ni=atoms->natoms-atoms->n0;
+    const int npow=epairBasisPow;
+    double zero_coefs[npow]; for(int p=0;p<npow;p++) zero_coefs[p]=0.0;
     for(int ii=0; ii<ni; ii++){
         const int i=i0+ii;
         const bool bEpi=adata->host[i]>=0;
@@ -1306,10 +1332,11 @@ void evalSampleCorrectionPhi(int isamp, const Basis& basis, double* phi, int npa
             const bool bEpj=adata->host[j]>=0;
             if(bEpi==bEpj) continue;
             const int te=atoms->atypes[bEpi ? i : j];
-            const int ta=atoms->atypes[bEpi ? j : i];
-            const PairFit& fit=pairFits[te*ntype+ta];
+            const PairFit& fit=pairFits[te*ntype+te];
             if(fit.epairCol<0) continue;
-            basis.evalEpair((apos[j]-apos[i]).norm(), typeREQs[te].x, phi, fit.epairCol);
+            double dEdcoef[4]={0,0,0,0};
+            getEpairSR((apos[j]-apos[i]).norm(), zero_coefs, 0.0, dEdcoef);
+            for(int p=0;p<npow;p++) phi[fit.epairCol+p] += dEdcoef[p];
         }
     }
 }
@@ -1326,8 +1353,7 @@ void accumNormalEqs(int npar, const double* phi, double b, double w, double* ATW
 
 /// @brief Serial streamed normal-equation builder: loops samples, evaluates phi, accumulates ATWA/ATWb/sumWB2
 /// Fills upper triangle then mirrors to lower.  Weights from weights[] or 1.0 if null.
-template<typename Basis>
-void buildNormalEqs(double* ATWA, double* ATWb, double& sumWB2, const Basis& basis)const{
+void buildNormalEqs(double* ATWA, double* ATWb, double& sumWB2)const{
     const int npar=nPairCols;
     for(int i=0; i<npar*npar; i++) ATWA[i]=0.0;
     for(int i=0; i<npar; i++) ATWb[i]=0.0;
@@ -1336,46 +1362,38 @@ void buildNormalEqs(double* ATWA, double* ATWb, double& sumWB2, const Basis& bas
     for(int isamp=0; isamp<samples.size(); isamp++){
         const double w=weights ? weights[isamp] : 1.0;
         if(!(w>=0.0) || !std::isfinite(w)) continue;
-        evalSampleCorrectionPhi(isamp, basis, phi.data(), npar);
+        evalSampleCorrectionPhi(isamp, phi.data(), npar);
         accumNormalEqs(npar, phi.data(), samples[isamp]->Energy-evalSampleBaseAtoms(isamp), w, ATWA, ATWb, sumWB2);
     }
     for(int p=0; p<npar; p++) for(int q=0; q<p; q++) ATWA[q*npar+p]=ATWA[p*npar+q];
 }
 
-/// @brief Convenience wrapper: rebuild pairFits then buildNormalEqs with polyGauss (backward compat for old R4blobLorentz name)
+/// @brief Convenience wrapper: rebuild pairFits then buildNormalEqs (backward compat for old R4blobLorentz name)
 void buildNormalEqs_EpairR4blobLorentz(double* ATWA, double* ATWb, double& sumWB2){
     buildPairFits();
-    buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow));
+    buildNormalEqs(ATWA, ATWb, sumWB2);
 }
 
-/// @brief Per-sample phi for parity testing — rebuilds pairFits, checks npar, delegates to template (backward compat)
+/// @brief Per-sample phi for parity testing — rebuilds pairFits, checks npar (backward compat)
 void evalSampleCorrectionPhi_EpairR4blobLorentz(int isamp, double* phi, int npar){
     buildPairFits();
     if(npar!=nPairCols){ printf("ERROR evalSampleCorrectionPhi: npar=%i expected=%i\n", npar, nPairCols); abort(); }
-    evalSampleCorrectionPhi(isamp, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow), phi, npar);
+    evalSampleCorrectionPhi(isamp, phi, npar);
 }
 
 /// @brief Generic dispatcher: build normal equations using the selected linear epairBasisType (>0 only)
 void buildNormalEqs_Epair(double* ATWA, double* ATWb, double& sumWB2){
     buildPairFits();
-    switch(epairBasisType){
-        case 1: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyExp(linearEpairCutoff, epairBasisPow)); break;
-        case 2: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow)); break;
-        case 3: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairSmoothstep(linearEpairCutoff, epairBasisPow)); break;
-        default: printf("ERROR buildNormalEqs_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort();
-    }
+    if(epairBasisType<=0){ printf("ERROR buildNormalEqs_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort(); }
+    buildNormalEqs(ATWA, ATWb, sumWB2);
 }
 
 /// @brief Generic dispatcher: per-sample phi using the selected linear epairBasisType (>0 only)
 void evalSampleCorrectionPhi_Epair(int isamp, double* phi, int npar){
     buildPairFits();
     if(npar!=nPairCols){ printf("ERROR evalSampleCorrectionPhi_Epair: npar=%i expected=%i\n", npar, nPairCols); abort(); }
-    switch(epairBasisType){
-        case 1: evalSampleCorrectionPhi(isamp, Basis_EpairPolyExp(linearEpairCutoff, epairBasisPow), phi, npar); break;
-        case 2: evalSampleCorrectionPhi(isamp, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow), phi, npar); break;
-        case 3: evalSampleCorrectionPhi(isamp, Basis_EpairSmoothstep(linearEpairCutoff, epairBasisPow), phi, npar); break;
-        default: printf("ERROR evalSampleCorrectionPhi_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort();
-    }
+    if(epairBasisType<=0){ printf("ERROR evalSampleCorrectionPhi_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort(); }
+    evalSampleCorrectionPhi(isamp, phi, npar);
 }
 
 /// @brief Main energy+gradient evaluation for one sample — dispatches to the model selected by `imodel`.
@@ -2120,11 +2138,11 @@ inline double getEpairSR( double r, const double* coefs, double H, double* dEdco
 /// the entire H-dependent correction vanishes. This is by design: H-bond corrections
 /// should only appear when both partners participate.
 ///
-/// **Caveat: epair–epair pairs are skipped.** When both bEpi and bEpj are true,
-/// the pair falls through to the "neither is epair" branch, which computes LJ/Morse
-/// using the epair's REQH parameters. This means epair–epair interactions use the
-/// base potential, not getEpairSR. This is intentional — epair corrections model
-/// the epair–real-atom interaction, not epair–epair.
+/// **Epair–epair pairs are skipped.** When both bEpi and bEpj are true, no energy
+/// contribution is added (only Coulomb from the Eel line above remains). This is
+/// intentional — epair corrections model the epair–real-atom interaction, not
+/// epair–epair. This also ensures Emodel = Ebase + phi^T x holds exactly, since
+/// evalSampleBaseAtoms and evalSampleCorrectionPhi also skip epair–epair pairs.
 __attribute__((hot))
 double evalExampleDerivs_LJQH2_SR( int i0, int ni, int j0, int nj, int*  types, Vec3d* ps, Quat4d* typeREQs, double* Qs, int* host, Quat4d* dEdREQs )const{
     //printf("evalExampleDerivs_LJQH2_SR() i0: %i ni: %i j0: %i nj: %i \n", i0, ni, j0, nj );
@@ -2174,18 +2192,18 @@ double evalExampleDerivs_LJQH2_SR( int i0, int ni, int j0, int nj, int*  types, 
             //     if( bEpi&&bEpi ){ w *= 0.5;    }
             //     Eij += getSR( r, H, w, dE_dH, dE_dw );
             
-            if( bEpi ){  
-                // epair SR correction
+            if( bEpi && !bEpj ){  
+                // epair SR correction (epair-real only, skip epair-epair)
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQi.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
                 else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
-            }else if( bEpj ){
+            }else if( bEpj && !bEpi ){
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQj.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
                 else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
-            }else{
+            }else if( !bEpi && !bEpj ){
                 const double u   = R0/r;
                 const double u3  = u*u*u;
                 const double u6  = u3*u3;
@@ -2260,18 +2278,18 @@ double evalExampleDerivs_LJr8QH2_SR( int i0, int ni, int j0, int nj, int*  types
             double dE_dH  = 0.0;
             double dE_dw  = 0.0;
             const bool bEpj = jh>=0;            
-            if( bEpi ){  
-                // epair SR correction
+            if( bEpi && !bEpj ){  
+                // epair SR correction (epair-real only, skip epair-epair)
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQi.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
                 else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
-            }else if( bEpj ){
+            }else if( bEpj && !bEpi ){
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQj.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
                 else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
-            }else{
+            }else if( !bEpi && !bEpj ){
                 const double u   = R0*ir;
                 const double u2  = u  * u;
                 const double u4  = u2 * u2;
@@ -2348,18 +2366,18 @@ double evalExampleDerivs_MorseQ_SR( int i0, int ni, int j0, int nj, int*  types,
             double dE_dw  = 0.0;
             const bool bEpj = jh>=0;
             
-            if( bEpi ){  
-                // epair SR correction
+            if( bEpi && !bEpj ){  
+                // epair SR correction (epair-real only, skip epair-epair)
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQi.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
                 else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
-            }else if( bEpj ){
+            }else if( bEpj && !bEpi ){
                 double dEdcoef[4] = {0,0,0,0};
                 Eij += getEpairSR( r, REQj.array, H, dEdcoef );
                 if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
                 else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
-            }else{
+            }else if( !bEpi && !bEpj ){
                 const double e       = exp( -alpha * ( r - R0 ) );
                 const double e2      = e * e;
                 const double e2p     = ( 1.0 + H ) * e2;

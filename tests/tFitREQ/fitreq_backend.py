@@ -150,6 +150,35 @@ def parse_xyz_to_grid(fname):
 
 # ─── Energy grid helpers ───
 
+def smoothstep_down(x, x_lo, x_hi):
+    """C1 smooth ramp from 1 (x ≤ x_lo) to 0 (x ≥ x_hi). Vectorized."""
+    t = np.clip((x_hi - x) / (x_hi - x_lo), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+def compute_fit_weights(E_shifted, kT=1.0, E_clamp_start=3.0, E_clamp_max=6.0):
+    """Compute per-sample weights from shifted reference energies.
+
+    Weight = Boltzmann × soft-clamp:
+    - **Boltzmann**: w_b = exp(-E / kT). Attractive (E<0) → w>1, repulsive (E>0) → w<1.
+      This emphasizes the physically important well region over the repulsive wall.
+    - **Soft-clamp**: w_c = smoothstep_down(E, E_clamp_start, E_clamp_max).
+      Smoothly zeros out very repulsive samples (E > E_clamp_start) so they don't
+      corrupt the fit with unreliable short-range reference data. C1 continuous —
+      no abrupt cutoff that would create numerical artifacts.
+
+    Args:
+        E_shifted: per-sample reference energies, shifted so asymptote ≈ 0 (eV)
+        kT: Boltzmann temperature in eV (controls attractive/repulsive weighting ratio)
+        E_clamp_start: energy above which soft-clamp begins reducing weight (eV)
+        E_clamp_max: energy above which weight is fully zeroed (eV)
+    Returns:
+        weights: per-sample weight array (same length as E_shifted)
+    """
+    E = np.where(np.isfinite(E_shifted), E_shifted, 0.0)
+    w_boltz = np.exp(-E / kT)
+    w_clamp = smoothstep_down(E, E_clamp_start, E_clamp_max)
+    return w_boltz * w_clamp
+
 def shift_grid(G):
     """Shift grid so the far-distance asymptote (last column) is ≈ 0.
     Uses nanmin of last column as reference — NOT last row (see common_caveates.md §6).
@@ -299,8 +328,8 @@ class FitReqSession:
         if not FitReqSession._initialized:
             self.fit.setVerbosity(0, PrintDOFs=0, PrintfDOFs=0, PrintBeforReg=0, PrintAfterReg=0)
             self.fit.setup(imodel=5, EvalJ=1, WriteJ=1, Regularize=1, Epairs=1)
-            self.fit.setGlobalParams(kMorse=1.7, Lepairs=0.9)
-            self.fit.setFilter(EmodelCut=10.0, EmodelCutStart=5.0, ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
+            self.fit.setGlobalParams(kMorse=1.7, Lepairs=1.5)
+            self.fit.setFilter(EmodelCut=5.0, EmodelCutStart=2.0, ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)  # eV (GUI shows kcal/mol)
             self.fit.loadTypes()
             FitReqSession._initialized = True
 
@@ -312,6 +341,17 @@ class FitReqSession:
         self.fit.loadXYZ(xyz_path, bAddEpairs=True)
         self.fit.reallocAposPersist()  # allocate persistent position buffer
         self.fit.getBuffs()
+
+        # Zero out epair type params (R,E,Q,H = 0) so that E_model = E_base + phi^T x.
+        # Without this, epair charges (Q=±0.5 from AtomTypes.dat) create Coulomb
+        # interactions in the full model that are NOT in evalSampleBaseAtoms,
+        # causing the linear fit to minimize the wrong objective.
+        tr = self.fit.typeREQs
+        ntype = tr.shape[0]
+        for ityp in range(ntype):
+            name = self.fit.getAtomTypeName(ityp)
+            if name and name.startswith('E'):
+                tr[ityp] = [0.0, 0.0, 0.0, 0.0]
 
         # Read which atom types are actually present in the samples
         self.types_present = self.fit.getTypesPresent()
@@ -358,6 +398,20 @@ class FitReqSession:
         seq = self.seq[:nmap]
         Gm[seq[:, 0], seq[:, 1]] = Es[:nmap]
         return Gm
+
+    def get_shifted_energies(self):
+        """Return per-sample shifted reference energies (asymptote ≈ 0, eV) in frame order.
+        Uses Gref (already shifted by parse_xyz_to_grid) flattened via seq."""
+        E = self.Gref[self.seq[:, 0], self.seq[:, 1]]
+        return np.where(np.isfinite(E), E, 0.0)
+
+    def get_weight_grid(self, weights):
+        """Map per-sample weights (frame order) to 2D grid W[angle, distance] for visualization."""
+        W = np.full_like(self.Gref, np.nan)
+        nmap = min(len(weights), len(self.seq))
+        seq = self.seq[:nmap]
+        W[seq[:, 0], seq[:, 1]] = weights[:nmap]
+        return W
 
     def get_sample_layout(self, isamp=0):
         """Return static layout for sample isamp via C++ getSampleLayout.

@@ -133,3 +133,68 @@ Lessons distilled from real debugging sessions in the FitHBonds project (C++ lib
 | One plot "crap", another "fine" | Independent shift/color scale, not data corruption |
 | Works standalone, fails in GUI | Memory layout difference, timing, global state |
 | Works after restart, not on first load | Global singleton can't be re-initialized; or first-run memory differs |
+
+---
+
+## 6. Fitting–Evaluation Consistency (The "Fit Makes It Worse" Bug)
+
+### The Trap
+A linear least squares fit is mathematically correct (minimizes its own objective), but applying the solution makes the **model** error worse. This happens when the fit's objective function differs from the model's energy decomposition.
+
+### Three Distinct Bugs Found in One Session
+
+1. **Dual basis implementations**: Fitting used `Basis_EpairPolyExp` structs starting at power 1; model used `getEpairSR()` starting at power 2. The fit optimized `Σ c_p · f^(p+1)` but the model evaluated `Σ c_p · f^(p+2)`. Same coefficients, different functions.
+
+2. **Epair–epair pairs in model but not in fit**: The model's `if(bEpi)` branch caught epair–epair pairs (both atoms are epairs) and computed `getEpairSR` for them. But `evalSampleCorrectionPhi` skipped epair–epair pairs. So `Emodel` included energy terms that `Ebase + phi^T x` didn't, breaking the identity `Emodel = Ebase + phi^T x`.
+
+3. **Per-pair columns vs per-type parameters**: The fit had 32 unknowns (one set per epair–atom type pair), but the model only had 4 parameters (one set per epair type). The GUI averaged 8 per-pair coefficients into 1 per-type coefficient — a lossy projection that destroyed the optimization's optimality.
+
+### Diagnostic Strategy: The Consistency Check
+
+The key diagnostic tool is **`verify_consistency.py`**: check that `Emodel = Ebase + phi^T x` holds to machine precision when coefficients are non-zero.
+
+```
+Emodel[i]     = full model energy (from getEs)
+Ebase[i]      = evalSampleBaseAtoms (baseline without epair corrections)
+phi^T x[i]    = evalSampleCorrectionPhi · coefficient vector
+diff[i]       = Emodel[i] - (Ebase[i] + phi^T x[i])
+max|diff|     = should be ~1e-15 (machine precision)
+```
+
+If `max|diff|` is significantly larger than machine epsilon, there is a **structural inconsistency** between the fitting objective and the model evaluation. No amount of weight tuning or coefficient clipping will fix it — you must find and fix the structural mismatch.
+
+### Generalization: The "Objective–Evaluation Identity"
+
+For any linear correction model `E_model = E_base + Σ_p c_p · φ_p`, the fitting objective `min Σ w_i · (E_ref[i] - E_base[i] - Σ_p c_p · φ_p[i])²` is only correct if:
+
+1. **Same basis functions**: The `φ_p` used in fitting are identical to those used in model evaluation. → Single source of truth (one function, not two).
+2. **Same pair set**: The pairs included in `E_base` and `φ_p` are exactly the pairs included in `E_model` (minus the correction). → No extra or missing pairs.
+3. **Same parameter mapping**: The coefficients `c_p` in the fit correspond 1:1 to the parameters in the model. → No averaging, no projection, no lossy reduction.
+
+Violating any of these three conditions causes the fit to optimize a different objective than the one being evaluated.
+
+### Debugging Workflow for "Fit Makes It Worse"
+
+1. **Run `verify_consistency.py`** — if `max|diff| > 1e-10`, there's a structural bug. Stop debugging weights and fix the structure first.
+2. **Check for dual implementations** — grep for the same mathematical function in two places. Compare outputs at identical inputs.
+3. **Check pair inclusion logic** — trace which pairs are included in `E_base`, `phi`, and `E_model`. They must be consistent.
+4. **Check parameter count** — `npar` in the fit must equal the number of free parameters in the model. If `npar` is larger, you're fitting more than the model can represent (averaging is a hack, not a fix).
+5. **Only after consistency holds** — then debug weights, regularization, coefficient clipping, etc.
+
+---
+
+## 7. Red Flags (Updated)
+
+| Symptom | Likely Cause |
+|---------|-------------|
+| Non-deterministic results, same input | Uninitialized memory (malloc/realloc/VLA) |
+| Values like 1e+260 | Uninitialized doubles read as large numbers |
+| Bug ~30-50% of runs | Uninitialized memory + allocator variance |
+| Parameter change has no effect | Wrong imodel, zeroed-out downstream, ctypes mismatch |
+| One plot "crap", another "fine" | Independent shift/color scale, not data corruption |
+| Works standalone, fails in GUI | Memory layout difference, timing, global state |
+| Works after restart, not on first load | Global singleton can't be re-initialized; or first-run memory differs |
+| **Fit makes weighted error worse** | **Fitting objective ≠ model evaluation (dual basis, extra pairs, or per-pair vs per-type mismatch)** |
+| **`max\|diff\|` > 1e-10 in consistency check** | **Structural inconsistency between fit and model — fix before tuning weights** |
+| **R² high but model error increases** | **Fit is correct for its own objective, but objective doesn't match model** |
+| **npar in fit > N free params in model** | **Per-pair columns instead of per-type; averaging is lossy** |

@@ -107,3 +107,63 @@ for(int i=natbak; i<atoms->natoms; i++){ atoms->charge[i] = 0.0; }
 
 ### Rule
 Both reference and model must be shifted by the **same amount** (reference's shift). Never shift independently.
+
+---
+
+## 7. Dual Basis Function Implementations (THE FITTING BUG)
+
+### Problem
+When the same mathematical function (e.g. polynomial basis for epair corrections) is implemented in **two separate places** — one for fitting, one for model evaluation — they can silently drift apart. This happened with:
+- `Basis_EpairPolyExp/PolyGauss` structs (used by fitting)
+- `getEpairSR()` (used by model evaluation)
+
+The structs started at power 1 (`fp=f`) while `getEpairSR` started at power 2 (`fp=f*f`). The fit optimized different basis functions than the model used, so applying the fitted coefficients **increased** the error instead of decreasing it.
+
+### Symptom
+- Linear least squares fit produces coefficients that make the weighted error **worse**
+- R² is high (fit is mathematically correct for its own objective), but the model error increases
+- The fit "works" mathematically but is optimizing the wrong function
+
+### Solution
+**Single source of truth.** Eliminate redundant basis implementations. Use `getEpairSR()` everywhere — both in `evalSampleCorrectionPhi()` (fitting) and `evalExampleDerivs_*_SR()` (model evaluation). Call it with zero coefficients to extract basis values: `getEpairSR(r, zero_coefs, 0.0, dEdcoef)` fills `dEdcoef[p] = φ_p(r)`.
+
+### Rule
+**Never duplicate a mathematical function across fitting and evaluation paths.** If you must, add a parity test that compares outputs at identical inputs.
+
+---
+
+## 8. Per-Pair vs Per-Type Fitting Columns
+
+### Problem
+The model uses **per-type** coefficients: one set of npow coefficients per epair type (e.g. E, E_h). But the fitting system was building **per-pair** columns: one set per (epairType, atomType) pair, producing 8× more unknowns than the model has parameters. The GUI then **averaged** per-pair coefficients down to per-type — a lossy operation that destroyed the optimization's correctness.
+
+### Symptom
+- Fit solves a 32×32 system but model only has 4 parameters
+- Averaging 8 per-pair coefficients into 1 per-type coefficient gives a suboptimal result
+- Weighted error may increase after fit even when the linear system is correctly solved
+
+### Solution
+`buildPairFits()` assigns columns **per epair type** (not per pair). `evalSampleCorrectionPhi()` **accumulates** basis values from all atom types into the same epair-type column. The fit directly solves for the per-type coefficients the model uses. No averaging needed.
+
+### Rule
+**The number of unknowns in the linear system must exactly match the number of free parameters in the model.** If the model has N parameters, the normal equations must be N×N. Any mismatch (more unknowns → averaging, fewer → can't represent all parameters) is a bug.
+
+---
+
+## 9. Epair–Epair Interactions
+
+### Problem
+Epair–epair pairs (both atoms are electron pairs) were inadvertently included in the model energy via `if(bEpi)` catching the case where both i and j are epairs. But `evalSampleCorrectionPhi` skips epair–epair pairs (`if(bEpi==bEpj) continue`). This caused `Emodel ≠ Ebase + phi^T x`.
+
+### Symptom
+- Consistency check (`verify_consistency.py`) shows `max|diff| ~ 0.15 eV` instead of `~1e-15`
+- Fit appears to work but the model energy includes terms the fit doesn't account for
+
+### Solution
+In all `_SR` functions, use `if(bEpi && !bEpj)` instead of `if(bEpi)`. Epairs interact only with real atoms, never with each other. This must be consistent across:
+- `evalExampleDerivs_*_SR()` — model energy
+- `evalSampleBaseAtoms()` — baseline energy
+- `evalSampleCorrectionPhi()` — basis vector
+
+### Rule
+**Epair–epair pairs are always skipped.** Epairs model the interaction between a lone pair and a real atom. Epair–epair interactions have no physical meaning in this model and introduce inconsistency between fitting and evaluation.

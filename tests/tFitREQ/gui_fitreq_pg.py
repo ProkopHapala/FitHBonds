@@ -26,7 +26,8 @@ os.environ['PYQTGRAPH_QT_LIB'] = 'PyQt5'
 import pyqtgraph as pg
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QFormLayout, QScrollArea, QDoubleSpinBox, QSpinBox, QCheckBox,
-                             QPushButton, QLabel, QComboBox, QFileDialog, QMessageBox, QShortcut)
+                             QPushButton, QLabel, QComboBox, QFileDialog, QMessageBox, QShortcut,
+                             QLineEdit)
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QKeySequence
 
@@ -37,7 +38,7 @@ from fitreq_backend import (
     parse_xyz_to_grid, shift_grid, polar_to_cartesian, extract_min_curves,
     parse_dof_file, write_dof_file,
     scan_data_dir, get_unique_donors, get_unique_acceptors,
-    FitReqSession, ev2kcal,
+    FitReqSession, ev2kcal, compute_fit_weights,
 )
 from basis_functions import (smoothstep_down, R4blob_pow, lorentzian,
     epair_poly_exp, epair_poly_gauss, epair_smoothstep_pow, epair_fc_lorentz, R4blob)
@@ -59,12 +60,17 @@ class FitReqGUI(QMainWindow):
         self.ref_r_min, self.ref_r_max = None, None
         self._layout_cache = None  # cache for get_sample_layout result
         self._apos_persist = None  # cache for get_apos_persist buffer view
-        # Build seismic colormap from matplotlib (blue-white-red, darker extremes)
+        # Build colormaps from matplotlib
         import matplotlib.pyplot as _plt
-        _cmap_mpl = _plt.get_cmap('seismic')
         _pos = np.linspace(0, 1, 256)
+        # Diverging (signed data: Difference, Ref, Model)
+        _cmap_mpl = _plt.get_cmap('seismic')
         _colors = _cmap_mpl(_pos)
         self.cmap = pg.ColorMap(pos=_pos, color=(_colors[:, :3] * 255).astype(np.uint8))
+        # Sequential (positive-only data: Weights, |Error|, |w·Error|)
+        _cmap_seq = _plt.get_cmap('magma')
+        _colors_seq = _cmap_seq(_pos)
+        self.cmap_seq = pg.ColorMap(pos=_pos, color=(_colors_seq[:, :3] * 255).astype(np.uint8))
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -154,7 +160,7 @@ class FitReqGUI(QMainWindow):
         # ── Global params
         layout.addRow(QLabel("<b>Globals</b>"))
         self.spin_kMorse = QDoubleSpinBox(); self.spin_kMorse.setRange(0, 10); self.spin_kMorse.setSingleStep(0.05); self.spin_kMorse.setValue(1.7)
-        self.spin_Lepairs = QDoubleSpinBox(); self.spin_Lepairs.setRange(0, 5); self.spin_Lepairs.setSingleStep(0.05); self.spin_Lepairs.setValue(0.9)
+        self.spin_Lepairs = QDoubleSpinBox(); self.spin_Lepairs.setRange(0, 5); self.spin_Lepairs.setSingleStep(0.05); self.spin_Lepairs.setValue(1.5)
         layout.addRow("kMorse:", self.spin_kMorse)
         layout.addRow("Lepairs:", self.spin_Lepairs)
 
@@ -164,6 +170,13 @@ class FitReqGUI(QMainWindow):
         self.combo_view.setCurrentIndex(1)  # default to Cartesian
         self.combo_view.currentIndexChanged.connect(self.trigger_update)
         layout.addRow("View:", self.combo_view)
+
+        # ── Diff panel content selector
+        self.combo_diff_view = QComboBox()
+        self.combo_diff_view.addItems(["Difference", "Weights", "Weighted Error", "Unweighted Error"])
+        self.combo_diff_view.setCurrentIndex(0)
+        self.combo_diff_view.currentIndexChanged.connect(self.trigger_update)
+        layout.addRow("3rd panel:", self.combo_diff_view)
 
         # ── Show atoms overlay
         self.chk_show_atoms = QCheckBox("Show atoms")
@@ -211,19 +224,54 @@ class FitReqGUI(QMainWindow):
 
         # ── Linear Epair Fitting
         layout.addRow(QLabel("<b>Linear Epair Fitting</b>"))
+
+        # ── Weight parameters
+        layout.addRow(QLabel("<i>Sample Weights</i>"))
+        self.spin_w_kT = QDoubleSpinBox(); self.spin_w_kT.setRange(0.01, 250.0); self.spin_w_kT.setSingleStep(0.5); self.spin_w_kT.setValue(5.0)
+        layout.addRow("kT [kcal/mol]:", self.spin_w_kT)
+        self.spin_w_clamp_start = QDoubleSpinBox(); self.spin_w_clamp_start.setRange(0.0, 500.0); self.spin_w_clamp_start.setSingleStep(0.5); self.spin_w_clamp_start.setValue(3.0)
+        layout.addRow("Clamp start [kcal/mol]:", self.spin_w_clamp_start)
+        self.spin_w_clamp_max = QDoubleSpinBox(); self.spin_w_clamp_max.setRange(0.0, 500.0); self.spin_w_clamp_max.setSingleStep(0.5); self.spin_w_clamp_max.setValue(5.0)
+        layout.addRow("Clamp max [kcal/mol]:", self.spin_w_clamp_max)
+        self.spin_w_kT.valueChanged.connect(self.trigger_update)
+        self.spin_w_clamp_start.valueChanged.connect(self.trigger_update)
+        self.spin_w_clamp_max.valueChanged.connect(self.trigger_update)
+        self.chk_use_weights = QCheckBox("Use Boltzmann weights"); self.chk_use_weights.setChecked(True)
+        self.chk_use_weights.stateChanged.connect(self.trigger_update)
+        layout.addRow(self.chk_use_weights)
+        # C++ model-energy filter (clamps over-repulsive samples in the backend)
+        self.spin_emodel_cut = QDoubleSpinBox(); self.spin_emodel_cut.setRange(0.1, 1200.0); self.spin_emodel_cut.setSingleStep(5.0); self.spin_emodel_cut.setValue(115.0)
+        layout.addRow("EmodelCut [kcal/mol]:", self.spin_emodel_cut)
+        self.spin_emodel_cut_start = QDoubleSpinBox(); self.spin_emodel_cut_start.setRange(0.0, 1200.0); self.spin_emodel_cut_start.setSingleStep(5.0); self.spin_emodel_cut_start.setValue(46.0)
+        layout.addRow("EmodelCutStart [kcal/mol]:", self.spin_emodel_cut_start)
         self.combo_epair_basis = QComboBox()
         self.combo_epair_basis.addItems(["polyExp (linear)", "polyGauss (linear)", "smoothstep (linear)", "gauss (nonlinear)", "exp (nonlinear)", "fcLorentz (nonlinear)"])
-        self.combo_epair_basis.setCurrentIndex(0)  # polyExp default
+        self.combo_epair_basis.setCurrentIndex(1)  # polyGauss default
         layout.addRow("Basis:", self.combo_epair_basis)
 
-        self.spin_epair_rc = QDoubleSpinBox(); self.spin_epair_rc.setRange(0.5, 20.0); self.spin_epair_rc.setSingleStep(0.1); self.spin_epair_rc.setValue(3.0)
+        self.spin_epair_rc = QDoubleSpinBox(); self.spin_epair_rc.setRange(0.5, 20.0); self.spin_epair_rc.setSingleStep(0.1); self.spin_epair_rc.setValue(4.0)
         layout.addRow("Rc [Å]:", self.spin_epair_rc)
 
         self.spin_epair_npow = QSpinBox(); self.spin_epair_npow.setRange(1, 4); self.spin_epair_npow.setValue(2)
         layout.addRow("n_pow:", self.spin_epair_npow)
 
         self.spin_epair_prior = QDoubleSpinBox(); self.spin_epair_prior.setRange(0, 100); self.spin_epair_prior.setSingleStep(0.001); self.spin_epair_prior.setDecimals(4); self.spin_epair_prior.setValue(0.01)
-        layout.addRow("Prior:", self.spin_epair_prior)
+        layout.addRow("L2 prior:", self.spin_epair_prior)
+
+        self.spin_epair_maxcoef = QDoubleSpinBox(); self.spin_epair_maxcoef.setRange(0, 100); self.spin_epair_maxcoef.setSingleStep(0.1); self.spin_epair_maxcoef.setDecimals(3); self.spin_epair_maxcoef.setValue(10.0)
+        layout.addRow("Max |coef|:", self.spin_epair_maxcoef)
+
+        # ── Type selection for fitting
+        layout.addRow(QLabel("<i>Fit type selection</i>"))
+        self.combo_fit_preset = QComboBox()
+        self.combo_fit_preset.addItems(["All epairs", "E only", "E_h only", "Atoms H", "All (epairs+H)", "Custom"])
+        self.combo_fit_preset.setCurrentIndex(1)  # E only default
+        self.combo_fit_preset.currentIndexChanged.connect(self._on_fit_preset_changed)
+        layout.addRow("Preset:", self.combo_fit_preset)
+        self.edit_fit_types = QLineEdit()
+        self.edit_fit_types.setText("E")
+        self.edit_fit_types.setToolTip("Comma-separated type names to fit.\nEpair types (E, E_h) → epair correction coefficients.\nAtom types (O_3, H_O) → atom H (softness) parameter.\n'all' = fit all epair types (use 'All (epairs+H)' preset for both).")
+        layout.addRow("Fit types:", self.edit_fit_types)
 
         btn_fit_epairs = QPushButton("Fit Epairs (Linear)")
         btn_fit_epairs.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold;")
@@ -389,11 +437,13 @@ class FitReqGUI(QMainWindow):
         self.plot_rmin = pg.PlotWidget(title="r_min(angle)")
         self.plot_rmin.setLabel('bottom', 'Angle [deg]'); self.plot_rmin.setLabel('left', 'Distance [Å]')
         self.plot_rmin.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_rmin.addLegend(offset=(-10, 10))
         line_row.addWidget(self.plot_rmin)
 
         self.plot_emin = pg.PlotWidget(title="E_min(angle)")
         self.plot_emin.setLabel('bottom', 'Angle [deg]'); self.plot_emin.setLabel('left', 'Energy')
         self.plot_emin.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_emin.addLegend(offset=(-10, 10))
         line_row.addWidget(self.plot_emin)
 
         line_container = QWidget()
@@ -521,6 +571,63 @@ class FitReqGUI(QMainWindow):
         vmin = min(Emin_ref * 1.2, 0.0)  # ensure vmin <= 0
         vmax = -vmin
 
+        # ── Compute 3rd panel content based on combo_diff_view selection
+        diff_mode = self.combo_diff_view.currentText()
+        D_plot = None
+        diff_vmin, diff_vmax = vmin, vmax
+        diff_title = f"Difference ({unit})"
+        b_diff_sequential = False  # use magma for positive-only, seismic for signed
+        if GMS_plot is not None:
+            D_raw = GMS_plot - GRS_plot  # unweighted error (kcal/mol)
+            if diff_mode == "Difference":
+                D_plot = D_raw
+                diff_title = f"Difference ({unit})"
+            elif diff_mode == "Unweighted Error":
+                D_plot = np.abs(D_raw)
+                total_err = float(np.nansum(np.abs(D_raw)))
+                diff_title = f"|Error| ({unit})  Σ={total_err:.2f}"
+                print(f"  [plot] Unweighted Error: Σ|error|={total_err:.4f} {unit}")
+                diff_vmin = 0; diff_vmax = float(np.nanmax(np.abs(D_raw))) if np.any(np.isfinite(D_raw)) else 1.0
+                b_diff_sequential = True
+            elif diff_mode == "Weights":
+                if self.chk_use_weights.isChecked():
+                    kcal2eV = 1.0 / ev2kcal
+                    kT = self.spin_w_kT.value() * kcal2eV
+                    E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+                    E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+                else:
+                    kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7  # effectively uniform
+                E_shifted = self.session.get_shifted_energies()
+                w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+                w = w / w.max()  # normalize so max weight = 1.0
+                W_grid = self.session.get_weight_grid(w)
+                D_plot = W_grid
+                diff_title = "Weights"
+                diff_vmin = 0.0; diff_vmax = 1.0
+                b_diff_sequential = True
+            elif diff_mode == "Weighted Error":
+                if self.chk_use_weights.isChecked():
+                    kcal2eV = 1.0 / ev2kcal
+                    kT = self.spin_w_kT.value() * kcal2eV
+                    E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+                    E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+                else:
+                    kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7
+                E_shifted = self.session.get_shifted_energies()
+                w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+                w = w / w.max()  # normalize so max weight = 1.0
+                W_grid = self.session.get_weight_grid(w)
+                D_plot = np.abs(D_raw) * W_grid
+                total_w_err = float(np.nansum(np.abs(D_raw) * W_grid))
+                diff_title = f"|w·Error| ({unit})  Σ={total_w_err:.2f}"
+                print(f"  [plot] Weighted Error: Σ|w·error|={total_w_err:.4f} {unit}  (kT={self.spin_w_kT.value():.1f} clamp=[{self.spin_w_clamp_start.value():.1f},{self.spin_w_clamp_max.value():.1f}])")
+                diff_vmin = 0; diff_vmax = float(np.nanmax(np.abs(D_raw * W_grid))) if np.any(np.isfinite(D_raw * W_grid)) else 1.0
+                b_diff_sequential = True
+        # Swap colormap: magma for positive-only, seismic for signed
+        _cmap_use = self.cmap_seq if b_diff_sequential else self.cmap
+        self.img_diff.setColorMap(_cmap_use)
+        self.cbar_diff.setColorMap(_cmap_use)
+
         # View mode: polar [angle,distance] or cartesian [x,y]
         bCart = self.combo_view.currentIndex() == 1
 
@@ -535,10 +642,11 @@ class FitReqGUI(QMainWindow):
                 self.img_model.setImage(GMS_cart, levels=[vmin, vmax], axisOrder='row-major')
                 self.cbar_model.setLevels(values=(vmin, vmax))
                 self.plot_model.setTitle(f"Model ({unit})")
-                D_cart = GMS_cart - GRS_cart
-                self.img_diff.setImage(D_cart, levels=[vmin, vmax], axisOrder='row-major')
-                self.cbar_diff.setLevels(values=(vmin, vmax))
-                self.plot_diff.setTitle(f"Difference ({unit})")
+                if D_plot is not None:
+                    D_cart, _, _ = polar_to_cartesian(D_plot, self.session.angles, self.session.distances)
+                    self.img_diff.setImage(D_cart, levels=[diff_vmin, diff_vmax], axisOrder='row-major')
+                    self.cbar_diff.setLevels(values=(diff_vmin, diff_vmax))
+                    self.plot_diff.setTitle(diff_title)
             for p, img in [(self.plot_ref, self.img_ref), (self.plot_model, self.img_model), (self.plot_diff, self.img_diff)]:
                 self._set_plot_labels_cart(p, direction=self.combo_direction.currentText())
                 img.setRect(x_ax[0], y_ax[0], x_ax[-1] - x_ax[0], y_ax[-1] - y_ax[0])
@@ -553,10 +661,10 @@ class FitReqGUI(QMainWindow):
                 self.img_model.setImage(GMS_plot, levels=[vmin, vmax])
                 self.cbar_model.setLevels(values=(vmin, vmax))
                 self.plot_model.setTitle(f"Model ({unit})")
-                D = GMS_plot - GRS_plot
-                self.img_diff.setImage(D, levels=[vmin, vmax])
-                self.cbar_diff.setLevels(values=(vmin, vmax))
-                self.plot_diff.setTitle(f"Difference ({unit})")
+                if D_plot is not None:
+                    self.img_diff.setImage(D_plot, levels=[diff_vmin, diff_vmax])
+                    self.cbar_diff.setLevels(values=(diff_vmin, diff_vmax))
+                    self.plot_diff.setTitle(diff_title)
             dist_finite = self.session.distances[np.isfinite(self.session.distances)]
             ang_finite = self.session.angles[np.isfinite(self.session.angles)]
             for p, img in [(self.plot_ref, self.img_ref), (self.plot_model, self.img_model), (self.plot_diff, self.img_diff)]:
@@ -588,16 +696,16 @@ class FitReqGUI(QMainWindow):
 
         # Update line plots
         self.plot_rmin.clear()
-        self.plot_rmin.plot(self.session.angles, rR, pen='k', symbol='o', symbolSize=4, name='Ref')
+        self.plot_rmin.plot(self.session.angles, rR, pen=pg.mkPen('b', width=2), name='Reference')
         if rM is not None:
-            self.plot_rmin.plot(self.session.angles, rM, pen='r', symbol='o', symbolSize=4, name='Model')
+            self.plot_rmin.plot(self.session.angles, rM, pen=pg.mkPen('r', width=2), name='Fit')
         if self.ref_r_min is not None:
             self.plot_rmin.setYRange(self.ref_r_min, self.ref_r_max)
 
         self.plot_emin.clear()
-        self.plot_emin.plot(self.session.angles, eR_plot, pen='k', symbol='o', symbolSize=4, name='Ref')
+        self.plot_emin.plot(self.session.angles, eR_plot, pen=pg.mkPen('b', width=2), name='Reference')
         if eM_plot is not None:
-            self.plot_emin.plot(self.session.angles, eM_plot, pen='r', symbol='o', symbolSize=4, name='Model')
+            self.plot_emin.plot(self.session.angles, eM_plot, pen=pg.mkPen('r', width=2), name='Fit')
         if self.ref_e_min is not None:
             self.plot_emin.setYRange(self.ref_e_min, self.ref_e_max)
         self.plot_emin.setLabel('left', f'E [{unit}]')
@@ -691,8 +799,140 @@ class FitReqGUI(QMainWindow):
         self._sync_epair_basis()
         self.trigger_update()
 
+    def _on_fit_preset_changed(self):
+        """When preset combo changes, update the fit types text box accordingly.
+        Presets select which types to fit — epair types get epair corrections, atom types get H parameters."""
+        if self.session is None: return
+        preset = self.combo_fit_preset.currentText()
+        if preset == "All epairs":
+            self.edit_fit_types.setText("all")
+        elif preset == "E only":
+            self.edit_fit_types.setText("E")
+        elif preset == "E_h only":
+            self.edit_fit_types.setText("E_h")
+        elif preset == "Atoms H":
+            names = [t['name'] for t in self.session.get_present_types() if 'E' not in t['name'] and 'epair' not in t['name'].lower()]
+            self.edit_fit_types.setText(",".join(names) if names else "all")
+        elif preset == "All (epairs+H)":
+            self.edit_fit_types.setText("all")
+        # "Custom" — don't change the text, let user edit
+
+    def _parse_fit_types(self):
+        """Parse the fit types text box. Returns a set of type indices to fit, or None for 'all'.
+        Resolves type names to indices via getAtomTypeName. Also accepts numeric indices."""
+        text = self.edit_fit_types.text().strip()
+        if not text or text.lower() == "all":
+            return None
+        tokens = [t.strip() for t in text.split(",") if t.strip()]
+        if not tokens:
+            return None
+        selected = set()
+        # Build name→index map from present types
+        name_to_idx = {}
+        for tinfo in self.session.get_present_types():
+            name_to_idx[tinfo['name']] = tinfo['ityp']
+        for tok in tokens:
+            if tok.isdigit():
+                selected.add(int(tok))
+            elif tok in name_to_idx:
+                selected.add(name_to_idx[tok])
+            else:
+                print(f"  WARNING: type '{tok}' not found in present types, skipping")
+        return selected if selected else None
+
+    def _get_epair_types(self):
+        """Return set of type indices that are epairs (by name heuristic)."""
+        present = self.session.get_present_types()
+        return {t['ityp'] for t in present if 'E' in t['name'] or 'epair' in t['name'].lower()}
+
+    def _build_column_mask(self, mapping, npow, selected_types, epair_types):
+        """Build a boolean mask of length npar indicating which columns to fit.
+        A column is included if the epair type in the (te,ta) pair is in selected_types.
+        The epair type is whichever of te/ta is in epair_types."""
+        if selected_types is None:
+            return None  # all columns
+        npar = max(col + npow for _, _, col in mapping)
+        mask = np.zeros(npar, dtype=bool)
+        for te, ta, col in mapping:
+            # Identify which of (te, ta) is the epair type
+            epair_te = te if te in epair_types else (ta if ta in epair_types else None)
+            if epair_te is not None and epair_te in selected_types:
+                mask[col:col+npow] = True
+        return mask
+
+    def _build_atom_H_design(self, atom_types_sel, kMorse):
+        """Build per-sample design matrix columns for atom H parameters.
+        Since H = Hi*Hj is bilinear, we fit H_pair = Hi*Hj per atom-type pair.
+        The derivative dE/dH_pair = E0 * e^2 is always non-zero (unlike dE/dHi = Hj*E0*e^2 which vanishes at H=0).
+        Returns (A_atom, pair_list, Eref_per_sample, Ebase_per_sample).
+        pair_list = [(ti, tj), ...] mapping pairs to columns."""
+        nbatch = fit.nbatch
+        natoms_max = fit.natoms_max[0] if hasattr(fit, 'natoms_max') else 20
+        typeREQs = fit.typeREQs  # shape (ntype, 4): [R, E, Q, H]
+        atom_type_set = set(atom_types_sel)
+        # First pass: discover unique atom-type pairs and assign columns
+        pair_set = set()
+        for isamp in range(nbatch):
+            layout = fit.getSampleLayout(isamp, natoms_max)
+            atype = layout['atype']
+            host = layout['host']
+            n0 = layout['n0']
+            nat = len(atype)
+            for ii in range(n0, nat):
+                i = ii
+                if host[i] >= 0: continue
+                ti = atype[i]
+                if ti not in atom_type_set: continue
+                for jj in range(n0):
+                    j = jj
+                    if host[j] >= 0: continue
+                    tj = atype[j]
+                    if tj not in atom_type_set: continue
+                    if ti == tj: continue  # same-type: Hi²≥0 always clamped to 0, skip
+                    pair_key = tuple(sorted((ti, tj)))
+                    pair_set.add(pair_key)
+        pair_list = sorted(pair_set)
+        pair_to_col = {p: i for i, p in enumerate(pair_list)}
+        npar_atom = len(pair_list)
+        A_atom = np.zeros((nbatch, npar_atom))
+        Eref = np.zeros(nbatch)
+        Ebase = np.zeros(nbatch)
+        for isamp in range(nbatch):
+            layout = fit.getSampleLayout(isamp, natoms_max)
+            pos = layout['pos']
+            atype = layout['atype']
+            host = layout['host']
+            n0 = layout['n0']
+            nat = len(atype)
+            Eref[isamp] = self.session.Erefs_raw[isamp] if hasattr(self.session, 'Erefs_raw') else 0.0
+            Ebase[isamp] = fit.evalSampleBaseAtoms(isamp)
+            for ii in range(n0, nat):
+                i = ii
+                if host[i] >= 0: continue
+                ti = atype[i]
+                if ti not in atom_type_set: continue
+                Ri = typeREQs[ti][0]; Ei = typeREQs[ti][1]
+                for jj in range(n0):
+                    j = jj
+                    if host[j] >= 0: continue
+                    tj = atype[j]
+                    if tj not in atom_type_set: continue
+                    if ti == tj: continue  # same-type: Hi²≥0 always clamped to 0, skip
+                    Rj = typeREQs[tj][0]; Ej = typeREQs[tj][1]
+                    r = np.sqrt(np.sum((pos[i] - pos[j])**2))
+                    R0 = Ri + Rj
+                    E0 = Ei * Ej
+                    e = np.exp(-kMorse * (r - R0))
+                    e2 = e * e
+                    pair_key = tuple(sorted((ti, tj)))
+                    col = pair_to_col[pair_key]
+                    # dE/dH_pair = E0 * e^2 (always non-zero)
+                    A_atom[isamp, col] += E0 * e2
+        return A_atom, pair_list, Eref, Ebase
+
     def run_fit_epairs(self):
-        """Run linear epair fit: set basis params, build normal equations, solve, update DOFs and plots."""
+        """Run linear fit: compute weights, select types, build normal equations, solve, update DOFs and plots.
+        Supports fitting epair correction coefficients AND atom H parameters simultaneously."""
         if self.session is None:
             QMessageBox.warning(self, "No System", "Load a system first.")
             return
@@ -704,47 +944,255 @@ class FitReqGUI(QMainWindow):
         rc = self.spin_epair_rc.value()
         npow = self.spin_epair_npow.value()
         prior = self.spin_epair_prior.value()
+        max_coef = self.spin_epair_maxcoef.value()
+        kMorse = self.spin_kMorse.value() if hasattr(self, 'spin_kMorse') else 1.7
+        Lepairs = self.spin_Lepairs.value() if hasattr(self, 'spin_Lepairs') else 1.5
 
-        # Apply basis settings to C++
+        # Apply basis settings and global params to C++
         self._sync_epair_basis()
+        fit.setGlobalParams(kMorse=kMorse, Lepairs=Lepairs)
+        # Sync C++ model-energy filter from GUI (convert kcal/mol → eV)
+        kcal2eV = 1.0 / ev2kcal
+        emodel_cut = (self.spin_emodel_cut.value() if hasattr(self, 'spin_emodel_cut') else 115.0) * kcal2eV
+        emodel_cut_start = (self.spin_emodel_cut_start.value() if hasattr(self, 'spin_emodel_cut_start') else 46.0) * kcal2eV
+        fit.setFilter(EmodelCut=emodel_cut, EmodelCutStart=emodel_cut_start,
+                      ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
 
-        # Build normal equations
-        ATWA, ATWb, sumWB2 = fit.buildNormalEqs_Epair()
-        npar = ATWb.size
-        if npar == 0:
-            QMessageBox.warning(self, "No Pairs", "No epair-atom pairs found in samples.")
+        # Compute and set sample weights (GUI values in kcal/mol, convert to eV for compute_fit_weights)
+        if self.chk_use_weights.isChecked():
+            kT = self.spin_w_kT.value() * kcal2eV
+            E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+            E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+            E_shifted = self.session.get_shifted_energies()
+            weights = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+            fit.setWeights(weights)
+            print(f"  weights: kT={kT:.4f}eV clamp=[{E_clamp_start:.4f},{E_clamp_max:.4f}]eV min={weights.min():.4e} max={weights.max():.4e} mean={weights.mean():.4e}")
+        else:
+            nbatch = fit.nbatch
+            weights = np.ones(nbatch)
+            fit.setWeights(weights)
+            print(f"  weights: uniform (n={nbatch})")
+
+        # Determine selected types and split into epair vs atom
+        selected_types = self._parse_fit_types()
+        epair_types = self._get_epair_types()
+        present = self.session.get_present_types()
+        all_types = {t['ityp'] for t in present}
+        atom_types = all_types - epair_types
+        preset = self.combo_fit_preset.currentText()
+
+        # Decide which atom types to fit H for, based on preset
+        if preset == "Atoms H":
+            selected_epair_types = set()
+            selected_atom_types = atom_types
+        elif preset == "All (epairs+H)":
+            selected_epair_types = epair_types
+            selected_atom_types = atom_types
+        elif selected_types is None:
+            # "All epairs" or "all" text — only epair, no atom H
+            selected_epair_types = epair_types
+            selected_atom_types = set()
+        else:
+            selected_epair_types = selected_types & epair_types
+            selected_atom_types = selected_types & atom_types
+
+        print(f"  selected epair types: {[fit.getAtomTypeName(t) for t in selected_epair_types]}")
+        print(f"  selected atom types (H): {[fit.getAtomTypeName(t) for t in selected_atom_types]}")
+
+        # Build epair normal equations in C++
+        ATWA_epair, ATWb_epair, sumWB2_epair = fit.buildNormalEqs_Epair()
+        npar_epair = ATWb_epair.size
+        mapping = fit.getPairFitsMapping()
+
+        # Build epair column mask (pass None only if truly fitting all epair types)
+        if selected_types is None or preset == "All (epairs+H)":
+            col_mask_epair = None  # all epair columns
+        elif selected_epair_types:
+            col_mask_epair = self._build_column_mask(mapping, npow, selected_epair_types, epair_types)
+        else:
+            # No epair types selected — create a mask of all False
+            npar_tmp = max(col + npow for _, _, col in mapping) if mapping else 0
+            col_mask_epair = np.zeros(npar_tmp, dtype=bool)
+
+        # If no atom H fitting needed, use the simple path
+        if not selected_atom_types:
+            if col_mask_epair is not None:
+                nfit = int(col_mask_epair.sum())
+                if nfit == 0:
+                    print(f"  No columns selected — parameters unchanged.")
+                    QMessageBox.information(self, "No Columns", "Type selection matches no fitting columns.\nParameters unchanged.")
+                    return
+                ATWA = ATWA_epair[np.ix_(col_mask_epair, col_mask_epair)]
+                ATWb = ATWb_epair[col_mask_epair]
+            else:
+                ATWA = ATWA_epair
+                ATWb = ATWb_epair
+                nfit = npar_epair
+            sumWB2 = sumWB2_epair
+            print(f"Linear epair fit: basis={ibasis} npow={npow} rc={rc} npar={npar_epair} nfit={nfit} sumWB2={sumWB2:.6e}")
+            sol = linear_solve(ATWA, ATWb, prior=prior)
+            x_sub = sol['x']
+            n_clipped = int(np.sum(np.abs(x_sub) > max_coef))
+            if n_clipped > 0:
+                x_sub = np.clip(x_sub, -max_coef, max_coef)
+                print(f"  clipped {n_clipped} coefficients to ±{max_coef}")
+            rss_info = rss_from_normal_eqs(x_sub, ATWA, ATWb, sumWB2, nfit)
+            print(f"  solved: RSS={rss_info['rss']:.6e} R²={1.0 - rss_info['rss']/sumWB2:.6f}")
+            if col_mask_epair is not None:
+                x = np.zeros(npar_epair)
+                x[col_mask_epair] = x_sub
+            else:
+                x = x_sub
+            self._apply_epair_solution(x, npow, selected_epair_types if selected_epair_types else None, epair_types)
+            self.update_epair_plots()
+            self.trigger_update()
+            # Compute and print total weighted error after fit (in kcal/mol)
+            type_params = {}
+            for ityp, spins in self.type_param_spins.items():
+                type_params[ityp] = [s.value() for s in spins]
+            Gm_after = self.session.evaluate(type_params, kMorse, Lepairs)
+            GRS_shifted, ref_shift = shift_grid(self.session.Gref)
+            Gm_clean = Gm_after.copy(); Gm_clean[np.abs(Gm_clean) > 1e10] = np.nan
+            GMS_after = (Gm_clean - ref_shift)
+            D_after = (GMS_after - GRS_shifted) * ev2kcal  # kcal/mol
+            kcal2eV = 1.0 / ev2kcal
+            kT_eV = self.spin_w_kT.value() * kcal2eV
+            cs_eV = self.spin_w_clamp_start.value() * kcal2eV
+            cm_eV = self.spin_w_clamp_max.value() * kcal2eV
+            E_shifted = self.session.get_shifted_energies()
+            w_after = compute_fit_weights(E_shifted, kT=kT_eV, E_clamp_start=cs_eV, E_clamp_max=cm_eV)
+            w_after = w_after / w_after.max()
+            W_grid_after = self.session.get_weight_grid(w_after)
+            total_w_err_after = float(np.nansum(np.abs(D_after) * W_grid_after))
+            total_err_after = float(np.nansum(np.abs(D_after)))
+            print(f"  Σ|w·error|={total_w_err_after:.4f} kcal/mol  Σ|error|={total_err_after:.4f} kcal/mol  (after fit)")
+            print(f"  epair coefficients applied to DOF spin boxes")
             return
-        print(f"Linear epair fit: basis={ibasis} npow={npow} rc={rc} npar={npar} sumWB2={sumWB2:.6e}")
 
-        # Solve with diagonal prior
-        sol = linear_solve(ATWA, ATWb, prior=prior)
-        x = sol['x']
-        rss_info = rss_from_normal_eqs(x, ATWA, ATWb, sumWB2, npar)
-        print(f"  solved: RSS={rss_info['rss']:.6e} R²={1.0 - rss_info['rss']/sumWB2:.6f}")
+        # --- Two-step fit: H_pair first, then epair corrections ---
+        # Simultaneous fit produces unphysical positive H_pair (clamped to 0 by C++).
+        # Two-step: (1) fit H_pair only, (2) apply H, re-evaluate Ebase, (3) fit epair on residual.
+        print(f"  Building atom H design matrix in Python...")
+        A_atom, pair_list, Eref_raw, Ebase = self._build_atom_H_design(selected_atom_types, kMorse)
+        npar_atom = len(pair_list)
+        nbatch = fit.nbatch
+        W = weights[:nbatch]
 
-        # Map solution back to DOF spin boxes
-        # buildPairFits creates columns per (epairType, atomType) pair, each with npow slots
-        # We extract per-epair-type coefficients by averaging across atom types
-        self._apply_epair_solution(x, npow)
+        if npar_atom == 0:
+            print(f"  No mixed atom-type pairs found for H fitting — parameters unchanged.")
+            QMessageBox.information(self, "No Pairs", "No mixed atom-type pairs found for H fitting.\nParameters unchanged.")
+            return
+
+        # Step 1: Fit H_pair only
+        b = Eref_raw - Ebase
+        AW_H = A_atom * W[:, None]
+        ATWA_H = A_atom.T @ AW_H
+        ATWb_H = AW_H.T @ b
+        sumWB2_H = np.sum(W * b * b)
+        sol_H = linear_solve(ATWA_H, ATWb_H, prior=prior)
+        x_H_pairs = sol_H['x']
+        # Clamp to ≤0 (C++ clamps H=Hi*Hj to ≤0)
+        x_H_pairs = np.minimum(x_H_pairs, 0.0)
+        rss_H = rss_from_normal_eqs(x_H_pairs, ATWA_H, ATWb_H, sumWB2_H, npar_atom)
+        print(f"  Step 1 — H_pair fit: npar={npar_atom} RSS={rss_H['rss']:.6e} R²={1.0 - rss_H['rss']/sumWB2_H:.6f}")
+        for i, (ti, tj) in enumerate(pair_list):
+            print(f"    H_pair({fit.getAtomTypeName(ti)},{fit.getAtomTypeName(tj)}) = {x_H_pairs[i]:.6f}")
+
+        # Decompose H_pair to individual atom H values
+        all_atom_types = sorted(set(t for pair in pair_list for t in pair))
+        type_to_idx = {t: i for i, t in enumerate(all_atom_types)}
+        n_atoms = len(all_atom_types)
+        if n_atoms == 2 and len(pair_list) == 1:
+            ti, tj = pair_list[0]
+            Hp = float(x_H_pairs[0])
+            abs_H = np.sqrt(abs(Hp))
+            atom_H_new = {ti: -abs_H, tj: abs_H}
+        else:
+            H_vals = np.full(n_atoms, -0.1)
+            for iteration in range(100):
+                for ia, ta in enumerate(all_atom_types):
+                    numer = 0.0; denom = 0.0
+                    for k, (ti, tj) in enumerate(pair_list):
+                        if ti == ta:
+                            partner_idx = type_to_idx[tj]
+                            numer += x_H_pairs[k] * H_vals[partner_idx]
+                            denom += H_vals[partner_idx] ** 2
+                        elif tj == ta:
+                            partner_idx = type_to_idx[ti]
+                            numer += x_H_pairs[k] * H_vals[partner_idx]
+                            denom += H_vals[partner_idx] ** 2
+                    if denom > 1e-12:
+                        H_vals[ia] = numer / denom
+            atom_H_new = {all_atom_types[i]: float(H_vals[i]) for i in range(n_atoms)}
+
+        # Apply atom H values to spin boxes
+        for ta, new_H in atom_H_new.items():
+            if ta in self.type_param_spins:
+                spins = self.type_param_spins[ta]
+                cur_H = spins[3].value()
+                spins[3].blockSignals(True)
+                spins[3].setValue(float(new_H))
+                spins[3].blockSignals(False)
+                name = fit.getAtomTypeName(ta)
+                print(f"    {name} (type {ta}): H = {cur_H:.6f} → {new_H:.6f}")
+
+        # Step 2: Fit epair corrections on residual (with new H applied)
+        # Re-evaluate Ebase with updated H values, then use C++ normal equations
+        if col_mask_epair is not None and col_mask_epair.sum() == 0:
+            print(f"  Step 2 — skipped (no epair types selected)")
+        else:
+            ATWA_epair2, ATWb_epair2, sumWB2_epair2 = fit.buildNormalEqs_Epair()
+            npar_epair2 = ATWb_epair2.size
+            if col_mask_epair is not None:
+                nfit2 = int(col_mask_epair.sum())
+                ATWA2 = ATWA_epair2[np.ix_(col_mask_epair, col_mask_epair)]
+                ATWb2 = ATWb_epair2[col_mask_epair]
+            else:
+                ATWA2 = ATWA_epair2; ATWb2 = ATWb_epair2; nfit2 = npar_epair2
+            sol2 = linear_solve(ATWA2, ATWb2, prior=prior)
+            x_sub2 = sol2['x']
+            n_clipped2 = int(np.sum(np.abs(x_sub2) > max_coef))
+            if n_clipped2 > 0:
+                x_sub2 = np.clip(x_sub2, -max_coef, max_coef)
+                print(f"  Step 2 — clipped {n_clipped2} coefficients to ±{max_coef}")
+            rss2 = rss_from_normal_eqs(x_sub2, ATWA2, ATWb2, sumWB2_epair2, nfit2)
+            print(f"  Step 2 — epair fit: npar={nfit2} RSS={rss2['rss']:.6e} R²={1.0 - rss2['rss']/sumWB2_epair2:.6f}")
+            if col_mask_epair is not None:
+                x_epair = np.zeros(npar_epair2)
+                x_epair[col_mask_epair] = x_sub2
+            else:
+                x_epair = x_sub2
+            self._apply_epair_solution(x_epair, npow, selected_epair_types if selected_types is not None or preset == "All (epairs+H)" else None, epair_types)
 
         # Update plots
         self.update_epair_plots()
         self.trigger_update()  # re-evaluate energy surfaces
 
-        print(f"  epair coefficients applied to DOF spin boxes")
+        print(f"  coefficients applied to DOF spin boxes")
 
-    def _apply_epair_solution(self, x, npow):
+    def _apply_epair_solution(self, x, npow, selected_types=None, epair_types=None):
         """Map linear fit solution vector back to DOF spin boxes (R,E,Q,H = coefs for powers 1..npow).
         Uses getPairFitsMapping to know which columns belong to which (epairType, atomType) pair.
-        Coefficients are averaged across atom types for each epair type."""
+        Coefficients are averaged across atom types for each epair type.
+        Only epair types that were selected for fitting get updated — others stay unchanged."""
         if self.session is None: return
         mapping = fit.getPairFitsMapping()
         if not mapping: return
-        # Group column ranges by epair type
+        if epair_types is None:
+            epair_types = self._get_epair_types()
+        # Group column ranges by epair type (only epair types, and only if selected)
         te_cols = {}
         for te, ta, col in mapping:
-            if te not in te_cols: te_cols[te] = []
-            te_cols[te].append((col, col + npow))
+            # Identify the epair type in this pair
+            epair_te = te if te in epair_types else (ta if ta in epair_types else None)
+            if epair_te is None: continue
+            # Only apply if this epair type was selected (or all selected)
+            if selected_types is not None and epair_te not in selected_types: continue
+            if epair_te not in te_cols: te_cols[epair_te] = []
+            te_cols[epair_te].append((col, col + npow))
+        if not te_cols:
+            print(f"  No epair types selected — spin boxes unchanged.")
+            return
         # Average coefficients per epair type and apply to DOF spin boxes
         for te, col_ranges in te_cols.items():
             coefs = np.zeros(npow)
