@@ -337,6 +337,7 @@ class FitReqSession:
 
     def _load_system(self, xyz_path):
         self.xyz_path = xyz_path
+        self.fit.clearSamples()
         self.fit.loadDOFSelection(fname=self.dof_file)
         self.fit.loadXYZ(xyz_path, bAddEpairs=True)
         self.fit.reallocAposPersist()  # allocate persistent position buffer

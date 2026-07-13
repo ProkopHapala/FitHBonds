@@ -196,25 +196,9 @@ class FitReqGUI(QMainWindow):
         self.chk_ignore_hb.stateChanged.connect(self.trigger_update)
         layout.addRow(self.chk_ignore_hb)
 
-        # ── Relaxation params
+        # ── Relaxation params (weights are shared with linear fit via kT/Clamp controls above)
         layout.addRow(QLabel("<b>Relaxation</b>"))
-        self.chk_soft_clamp = QCheckBox("Soft Clamp"); self.chk_soft_clamp.setChecked(True)
-        self.spin_sc_start = QDoubleSpinBox(); self.spin_sc_start.setRange(0, 10); self.spin_sc_start.setValue(4.0)
-        self.spin_sc_max = QDoubleSpinBox(); self.spin_sc_max.setRange(0, 10); self.spin_sc_max.setValue(6.0)
-        self.chk_user_weights = QCheckBox("User Weights"); self.chk_user_weights.setChecked(True)
-        self.spin_w_a = QDoubleSpinBox(); self.spin_w_a.setRange(0, 10); self.spin_w_a.setValue(1.0)
-        self.spin_w_alpha = QDoubleSpinBox(); self.spin_w_alpha.setRange(0, 10); self.spin_w_alpha.setValue(4.0)
-        self.spin_n_before = QSpinBox(); self.spin_n_before.setRange(1, 1000); self.spin_n_before.setValue(100)
-        self.spin_emin_min = QDoubleSpinBox(); self.spin_emin_min.setRange(-1, 1); self.spin_emin_min.setSingleStep(0.01); self.spin_emin_min.setValue(-0.02)
         self.spin_nstep = QSpinBox(); self.spin_nstep.setRange(1, 10000); self.spin_nstep.setValue(100)
-        layout.addRow(self.chk_soft_clamp)
-        layout.addRow("SC Start:", self.spin_sc_start)
-        layout.addRow("SC Max:", self.spin_sc_max)
-        layout.addRow(self.chk_user_weights)
-        layout.addRow("W a:", self.spin_w_a)
-        layout.addRow("W alpha:", self.spin_w_alpha)
-        layout.addRow("n_before:", self.spin_n_before)
-        layout.addRow("Emin min:", self.spin_emin_min)
         layout.addRow("n_steps:", self.spin_nstep)
 
         btn_relax = QPushButton("Relax (Hotkey: R)")
@@ -1252,14 +1236,68 @@ class FitReqGUI(QMainWindow):
     def run_relax(self):
         if self.session is None: return
         print("Starting relaxation..."); sys.stdout.flush()
-        # TODO: Relaxation currently uses DOF-based optimization; needs adaptation for type-based params
-        QMessageBox.information(self, "TODO", "Relaxation not yet adapted for type-based parameters.")
+
+        # 1. Sync GUI spin box values → typeREQs → DOFs
+        kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
+        fit.setGlobalParams(kMorse=kM, Lepairs=Lep)
+        self._sync_epair_basis()
+        for ityp, spins in self.type_param_spins.items():
+            vals = [s.value() for s in spins]
+            fit.setTypeToDOFs(ityp, vals)
+
+        # 2. Sync weights from GUI
+        kcal2eV = 1.0 / ev2kcal
+        if self.chk_use_weights.isChecked():
+            kT = self.spin_w_kT.value() * kcal2eV
+            E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+            E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+            E_shifted = self.session.get_shifted_energies()
+            weights = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+            fit.setWeights(weights)
+            print(f"  weights: kT={kT:.4f}eV min={weights.min():.4e} max={weights.max():.4e}")
+        else:
+            nbatch = fit.nbatch
+            fit.setWeights(np.ones(nbatch))
+            print(f"  weights: uniform (n={nbatch})")
+
+        # 3. Sync C++ model-energy filter from GUI (convert kcal/mol → eV)
+        emodel_cut = (self.spin_emodel_cut.value() if hasattr(self, 'spin_emodel_cut') else 115.0) * kcal2eV
+        emodel_cut_start = (self.spin_emodel_cut_start.value() if hasattr(self, 'spin_emodel_cut_start') else 46.0) * kcal2eV
+        fit.setFilter(EmodelCut=emodel_cut, EmodelCutStart=emodel_cut_start,
+                      ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
+
+        # 4. Run gradient descent optimization
+        nstep = self.spin_nstep.value()
+        ialg = 2  # Barzilai-Borwein short step
+        Fmax = 1e-6
+        dt = 0.01
+        max_step = 0.05
+        damping = 0.0
+        bClamp = True
+        print(f"  run(ialg={ialg}, nstep={nstep}, Fmax={Fmax}, dt={dt}, max_step={max_step})")
+        Err = fit.run(ialg, 0, nstep, Fmax, dt, max_step, damping, bClamp)  # iparallel=0 (no OMP)
+        print(f"  relaxation finished: Err={Err:.6e}")
+
+        # 5. Read back optimized DOF values → typeREQs → spin boxes
+        for ityp, spins in self.type_param_spins.items():
+            vals = fit.getTypeFromDOFs(ityp)
+            for c in range(4):
+                spins[c].blockSignals(True)
+                spins[c].setValue(float(vals[c]))
+                spins[c].blockSignals(False)
+            name = fit.getAtomTypeName(ityp)
+            print(f"  {name} (type {ityp}): R={vals[0]:.6f} E={vals[1]:.6f} Q={vals[2]:.6f} H={vals[3]:.6f}")
+
+        # 6. Update plots
+        self.update_epair_plots()
+        self.trigger_update()
+        print("  relaxation complete.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Interactive H-bond fitting with pyqtgraph')
     parser.add_argument('--data-dir', type=str, default='/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/', help='Directory with XYZ scan files')
-    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_MorseSR.dat', help='DOF selection file')
+    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_MorseSR_EhE.dat', help='DOF selection file')
     parser.add_argument('--xyz', type=str, default=None, help='Direct XYZ path (skip sub-system selection)')
     parser.add_argument('--show', type=int, default=1, help='1=show window (default), 0=headless auto-close after 3s')
     args = parser.parse_args()

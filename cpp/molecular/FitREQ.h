@@ -300,6 +300,8 @@ class FitREQ { public:
 
     bool bUpdateHostCharge = true;
 
+    double r_safe = 1e-4;  ///< softening to avoid 1/r singularity when epair overlaps atom (r=0)
+
     bool bSaveSampleToXYZ = false;
     char* xyz_out         = "out.xyz";
 
@@ -1292,7 +1294,7 @@ double evalSampleBaseAtoms(int isamp)const{
             const bool bEpj = adata->host[j]>=0;
             if(bEpi && bEpj) continue; // skip epair-epair (not in model either after fix)
             const Quat4d& REQj=typeREQs[atoms->atypes[j]];
-            const double r=(apos[j]-apos[i]).norm();
+            const double r=sqrt((apos[j]-apos[i]).norm2() + r_safe*r_safe);
             // Coulomb for all pairs (real-real + epair-real)
             E += Qs[i]*Qs[j]*COULOMB_CONST/r;
             // Morse only for real-real pairs
@@ -1909,6 +1911,7 @@ bool checkSampleRepulsion( double Eij, int i, int j, int ti, int tj, double r, b
 // Optimized versions of evaluation functions
 __attribute__((hot)) 
 static double evalExampleDerivs_LJQH2_uncorr( int i0, int ni, int j0, int nj, Vec3d* ps, Quat4d* REQs, int* host, int* fitted ){
+    constexpr double r_safe = 0.1;
     // this function compute energy of pairs of atoms which are not fitted, and  not variational derivatives, i.e. they are not included in the optimization
     printf("evalExampleDerivs_LJQH2_uncorr() i0: %i ni: %i j0: %i nj: %i \n", i0, ni, j0, nj );
     double Etot = 0.0;
@@ -1933,7 +1936,7 @@ static double evalExampleDerivs_LJQH2_uncorr( int i0, int ni, int j0, int nj, Ve
             const double E0  = REQi.y * REQj.y;
             const double Q   = REQi.z + REQj.z;
             const Vec3d  dij = ps[j] - pi;
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -1966,6 +1969,7 @@ static double evalExampleDerivs_LJQH2_uncorr( int i0, int ni, int j0, int nj, Ve
 // Optimized versions of evaluation functions
 __attribute__((hot)) 
 static double evalExampleDerivs_LJQH2_corr( int i0, int ni, int j0, int nj, int* aInd, Vec3d* ps, Quat4d* REQs, int* host, int* fitted, Quat4d* dEdREQs, bool bCheckAddJ ){
+    constexpr double r_safe = 0.1;
     printf("evalExampleDerivs_LJQH2_corr() i0: %i ni: %i j0: %i nj: %i \n", i0, ni, j0, nj );
     double Etot = 0.0;
     for(int ii=0; ii<ni; ii++) {
@@ -1989,7 +1993,7 @@ static double evalExampleDerivs_LJQH2_corr( int i0, int ni, int j0, int nj, int*
             const double E0  = REQi.y * REQj.y;
             const double Q   = REQi.z + REQj.z;
             const Vec3d  dij = ps[j] - pi;
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2176,7 +2180,7 @@ double evalExampleDerivs_LJQH2_SR( int i0, int ni, int j0, int nj, int*  types, 
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2269,7 +2273,7 @@ double evalExampleDerivs_LJr8QH2_SR( int i0, int ni, int j0, int nj, int*  types
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2356,7 +2360,7 @@ double evalExampleDerivs_MorseQ_SR( int i0, int ni, int j0, int nj, int*  types,
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2457,7 +2461,7 @@ double evalExampleDerivs_LJQr8H2( int i0, int ni, int j0, int nj, int* __restric
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2527,7 +2531,7 @@ double evalExampleDerivs_LJQH2( int i0, int ni, int j0, int nj, int* __restrict_
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            const double r       = dij.norm();
+            const double r       = sqrt(dij.norm2() + r_safe*r_safe);
             const double ir      = 1/r;
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
@@ -2613,7 +2617,7 @@ double evalExampleDerivs_MorseQH2( int i0, int ni, int j0, int nj, int* __restri
             const double sH      = (H<0.0) ? 1.0 : 0.0; // sH=1.0 if H2<0
             H *= sH;
             // --- Electrostatic
-            double r             = dij.norm();
+            double r             = sqrt(dij.norm2() + r_safe*r_safe);
             double ir            = 1/r;    
             const double dE_dQ   = ir * COULOMB_CONST;
             const double Eel     = Q * dE_dQ;
