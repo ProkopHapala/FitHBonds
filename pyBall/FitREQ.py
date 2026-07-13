@@ -205,6 +205,56 @@ lib.evalSampleBaseAtoms.restype = c_double
 def evalSampleBaseAtoms(isamp):
     """Fixed atom-only Morse+Coulomb cross-fragment energy for sample isamp."""
     return lib.evalSampleBaseAtoms(isamp)
+
+# void setEpairBasis(int ibasis, int npow)
+lib.setEpairBasis.argtypes = [c_int, c_int]
+lib.setEpairBasis.restype = None
+def setEpairBasis(ibasis, npow=2):
+    """Select epair basis type (0=R4blobLorentz,1=polyExp,2=polyGauss,3=smoothstep,4=fcLorentz) and power."""
+    lib.setEpairBasis(ibasis, npow)
+
+# void setLinearEpairCutoff(double rc)
+lib.setLinearEpairCutoff.argtypes = [c_double]
+lib.setLinearEpairCutoff.restype = None
+def setLinearEpairCutoff(rc):
+    """Set cutoff distance Rc for linear epair basis functions."""
+    lib.setLinearEpairCutoff(rc)
+
+# double buildNormalEqs_Epair(int npar, double* ATWA, double* ATWb)
+lib.buildNormalEqs_Epair.argtypes = [c_int, c_double_p, c_double_p]
+lib.buildNormalEqs_Epair.restype = c_double
+def buildNormalEqs_Epair():
+    """Build streamed normal equations using the selected epair basis.
+
+    Returns (ATWA, ATWb, sumWB2).  Call setEpairBasis() first to choose basis type and power."""
+    npar = getNPairCols()
+    ATWA = np.zeros((npar, npar))
+    ATWb = np.zeros(npar)
+    sumWB2 = lib.buildNormalEqs_Epair(npar, _np_as(ATWA,c_double_p), _np_as(ATWb,c_double_p))
+    return ATWA, ATWb, sumWB2
+
+# void evalSampleCorrectionPhi_Epair(int isamp, int npar, double* phi)
+lib.evalSampleCorrectionPhi_Epair.argtypes = [c_int, c_int, c_double_p]
+lib.evalSampleCorrectionPhi_Epair.restype = None
+def evalSampleCorrectionPhi_Epair(isamp, npar=None):
+    """Per-sample correction basis vector phi[npar] using the selected epair basis."""
+    if npar is None: npar = getNPairCols()
+    phi = np.zeros(npar)
+    lib.evalSampleCorrectionPhi_Epair(isamp, npar, _np_as(phi,c_double_p))
+    return phi
+
+# int getPairFitsMapping(int* te_out, int* ta_out, int* col_out)
+lib.getPairFitsMapping.argtypes = [c_int_p, c_int_p, c_int_p]
+lib.getPairFitsMapping.restype = c_int
+def getPairFitsMapping():
+    """Return list of (te, ta, col) triples for all active epair-atom pairs."""
+    n = lib.getPairFitsMapping(None, None, None)
+    if n <= 0: return []
+    te = np.zeros(n, dtype=np.int32)
+    ta = np.zeros(n, dtype=np.int32)
+    col = np.zeros(n, dtype=np.int32)
+    lib.getPairFitsMapping(te.ctypes.data_as(c_int_p), ta.ctypes.data_as(c_int_p), col.ctypes.data_as(c_int_p))
+    return list(zip(te.tolist(), ta.tolist(), col.tolist()))
     
 # double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
 lib.run.argtypes  = [c_int, c_int, c_int, c_double, c_double, c_double, c_double, c_bool]

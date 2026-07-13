@@ -78,16 +78,36 @@ def epair_gauss(r, w):
     return np.exp(-(r / w) ** 2)
 
 
-def epair_smoothstep_pow(r, rc, p):
-    return smoothstep_down(r, 0, rc) ** p
-
-
 def epair_r4blob_pow(r, rc, p):
     return R4blob_pow(r, rc, p)
 
 
 def epair_r4blob_lorentz(r, rc, w):
     return R4blob(r, rc) * lorentzian(r, w)
+
+
+def epair_poly_exp(r, rc, npow):
+    """Polynomial approximation of exponential: (1-r/rc)^npow, vanishes at r>=rc."""
+    u = np.clip(r / rc, 0, 1)
+    return np.where(u < 1.0, (1.0 - u) ** npow, 0.0)
+
+
+def epair_poly_gauss(r, rc, npow):
+    """Polynomial approximation of gaussian: (1-(r/rc)^2)^npow, vanishes at r>=rc."""
+    u = np.clip(r / rc, 0, 1)
+    return np.where(u < 1.0, (1.0 - u * u) ** npow, 0.0)
+
+
+def epair_smoothstep_pow(r, rc, npow):
+    """Smoothstep down (0..rc) raised to power npow, vanishes at r>=rc."""
+    return smoothstep_down(r, 0, rc) ** npow
+
+
+def epair_fc_lorentz(r, rc, npow, w):
+    """fc envelope (1-(r/rc)^2)^npow times Lorentzian 1/(w^2+r^2)."""
+    u = np.clip(r / rc, 0, 1)
+    fc = np.where(u < 1.0, (1.0 - u * u) ** npow, 0.0)
+    return fc * lorentzian(r, w)
 
 
 # ── Helper ──

@@ -39,6 +39,9 @@ from fitreq_backend import (
     scan_data_dir, get_unique_donors, get_unique_acceptors,
     FitReqSession, ev2kcal,
 )
+from basis_functions import (smoothstep_down, R4blob_pow, lorentzian,
+    epair_poly_exp, epair_poly_gauss, epair_smoothstep_pow, epair_fc_lorentz, R4blob)
+from linear_fit import linear_solve, rss_from_normal_eqs
 
 # ─── Main GUI ───
 
@@ -84,6 +87,8 @@ class FitReqGUI(QMainWindow):
 
         if self.session is not None:
             self._init_dof_spins()
+            self._sync_epair_basis()
+            self.update_epair_plots()
             self.do_evaluate_and_plot()
         elif self.pairs:
             # Auto-load default system (H2O-D1 + H2O-A1 + y) on startup
@@ -93,9 +98,23 @@ class FitReqGUI(QMainWindow):
     def _create_controls(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(320)
+        scroll.setFixedWidth(420)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # Compact style: small font, zero margins, tight spacing
+        scroll.setStyleSheet("""
+            QScrollArea { border: none; }
+            QWidget { font-size: 9px; }
+            QDoubleSpinBox, QSpinBox { max-height: 18px; min-height: 18px; padding: 0px 1px; font-size: 9px; }
+            QComboBox { max-height: 18px; min-height: 18px; padding: 0px 1px; font-size: 9px; }
+            QPushButton { max-height: 20px; min-height: 20px; padding: 0px 4px; font-size: 9px; }
+            QCheckBox { font-size: 9px; spacing: 2px; }
+            QLabel { font-size: 9px; }
+        """)
         content = QWidget()
+        content.setStyleSheet("margin: 0px; padding: 0px;")
         layout = QFormLayout(content)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
 
         # ── Sub-system selection
         layout.addRow(QLabel("<b>Sub-system Selection</b>"))
@@ -190,10 +209,40 @@ class FitReqGUI(QMainWindow):
         btn_relax.clicked.connect(self.run_relax)
         layout.addRow(btn_relax)
 
+        # ── Linear Epair Fitting
+        layout.addRow(QLabel("<b>Linear Epair Fitting</b>"))
+        self.combo_epair_basis = QComboBox()
+        self.combo_epair_basis.addItems(["polyExp (linear)", "polyGauss (linear)", "smoothstep (linear)", "gauss (nonlinear)", "exp (nonlinear)", "fcLorentz (nonlinear)"])
+        self.combo_epair_basis.setCurrentIndex(0)  # polyExp default
+        layout.addRow("Basis:", self.combo_epair_basis)
+
+        self.spin_epair_rc = QDoubleSpinBox(); self.spin_epair_rc.setRange(0.5, 20.0); self.spin_epair_rc.setSingleStep(0.1); self.spin_epair_rc.setValue(3.0)
+        layout.addRow("Rc [Å]:", self.spin_epair_rc)
+
+        self.spin_epair_npow = QSpinBox(); self.spin_epair_npow.setRange(1, 4); self.spin_epair_npow.setValue(2)
+        layout.addRow("n_pow:", self.spin_epair_npow)
+
+        self.spin_epair_prior = QDoubleSpinBox(); self.spin_epair_prior.setRange(0, 100); self.spin_epair_prior.setSingleStep(0.001); self.spin_epair_prior.setDecimals(4); self.spin_epair_prior.setValue(0.01)
+        layout.addRow("Prior:", self.spin_epair_prior)
+
+        btn_fit_epairs = QPushButton("Fit Epairs (Linear)")
+        btn_fit_epairs.setStyleSheet("background-color: #FF9800; color: white; font-weight: bold;")
+        btn_fit_epairs.clicked.connect(self.run_fit_epairs)
+        layout.addRow(btn_fit_epairs)
+
+        self.combo_epair_basis.currentIndexChanged.connect(self.update_epair_plots)
+        self.spin_epair_rc.valueChanged.connect(self.update_epair_plots)
+        self.spin_epair_npow.valueChanged.connect(self.update_epair_plots)
+        self.combo_epair_basis.currentIndexChanged.connect(self._on_epair_basis_changed)
+        self.spin_epair_rc.valueChanged.connect(self._on_epair_basis_changed)
+        self.spin_epair_npow.valueChanged.connect(self._on_epair_basis_changed)
+
         # ── Type params (populated after session loads)
         layout.addRow(QLabel("<b>Type Parameters</b>"))
         self.dof_container = QWidget()
         self.dof_layout = QFormLayout(self.dof_container)
+        self.dof_layout.setContentsMargins(0, 0, 0, 0)
+        self.dof_layout.setSpacing(1)
         layout.addRow(self.dof_container)
         self.type_param_spins = {}  # ityp -> [4 QDoubleSpinBox]
 
@@ -227,6 +276,9 @@ class FitReqGUI(QMainWindow):
             # Reload XYZ in same process — clear old samples first
             fit.clearSamples()
             self.session._load_system(xyz_path)
+            self._init_dof_spins()
+            self._sync_epair_basis()
+            self.update_epair_plots()
             self._layout_cache = None  # invalidate cache on new system
             self._apos_persist = None
             self.ref_e_min = self.ref_e_max = None
@@ -237,6 +289,8 @@ class FitReqGUI(QMainWindow):
         try:
             self.session = FitReqSession(xyz_path, self.dof_file)
             self._init_dof_spins()
+            self._sync_epair_basis()
+            self.update_epair_plots()
             self._layout_cache = None  # invalidate cache on new system
             self._apos_persist = None
             self.ref_e_min = self.ref_e_max = None
@@ -259,13 +313,19 @@ class FitReqGUI(QMainWindow):
         for tinfo in self.session.get_present_types():
             ityp = tinfo['ityp']; name = tinfo['name']; reqh = tinfo['REQH']
             row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(1)
             spins = []
             for c in range(4):
+                lbl = QLabel(comp_names[c])
+                lbl.setFixedWidth(10)
+                row.addWidget(lbl)
                 s = QDoubleSpinBox()
-                s.setRange(-10.0, 10.0); s.setDecimals(5); s.setSingleStep(0.01)
+                s.setRange(-10.0, 10.0); s.setDecimals(4); s.setSingleStep(0.01)
                 s.setValue(reqh[c])
                 s.valueChanged.connect(self.trigger_update)
-                row.addWidget(QLabel(comp_names[c])); row.addWidget(s)
+                s.valueChanged.connect(self.update_epair_plots)
+                row.addWidget(s, 1)  # stretch=1 so spin boxes share space evenly
                 spins.append(s)
             self.type_param_spins[ityp] = spins
             label = f"{name} (n={tinfo['count']}):"
@@ -339,6 +399,24 @@ class FitReqGUI(QMainWindow):
         line_container = QWidget()
         line_container.setLayout(line_row)
         layout.addWidget(line_container, stretch=1)
+
+        # Epair basis + linear combination plots
+        epair_row = QHBoxLayout()
+        self.plot_epair_basis = pg.PlotWidget(title="Epair Basis Functions")
+        self.plot_epair_basis.setLabel('bottom', 'r [Å]'); self.plot_epair_basis.setLabel('left', 'φ(r)')
+        self.plot_epair_basis.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_epair_basis.addLegend(offset=(-10, 10))
+        epair_row.addWidget(self.plot_epair_basis)
+
+        self.plot_epair_combo = pg.PlotWidget(title="Epair Linear Combination (per type)")
+        self.plot_epair_combo.setLabel('bottom', 'r [Å]'); self.plot_epair_combo.setLabel('left', 'V(r)')
+        self.plot_epair_combo.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_epair_combo.addLegend(offset=(-10, 10))
+        epair_row.addWidget(self.plot_epair_combo)
+
+        epair_container = QWidget()
+        epair_container.setLayout(epair_row)
+        layout.addWidget(epair_container, stretch=1)
 
         return container
 
@@ -523,6 +601,164 @@ class FitReqGUI(QMainWindow):
         if self.ref_e_min is not None:
             self.plot_emin.setYRange(self.ref_e_min, self.ref_e_max)
         self.plot_emin.setLabel('left', f'E [{unit}]')
+
+    def _eval_epair_basis(self, r, idx, rc, npow, w=0.3):
+        """Evaluate basis functions at r for the given dropdown index.
+        Returns array (len(r), npow) for linear, (len(r), 1) for nonlinear.
+        Powers start from 2 for C1 continuity at Rc."""
+        r = np.atleast_1d(r).astype(float)
+        # Map dropdown index to epairBasisType: 0-2 → 1-3 (linear), 3-5 → -1 to -3 (nonlinear)
+        ibasis = idx + 1 if idx < 3 else idx - 4
+        if ibasis > 0:
+            # Linear polynomial basis
+            phi = np.zeros((len(r), npow))
+            for p in range(npow):
+                pw = p + 2  # power 2..npow+1
+                if ibasis == 1:   phi[:, p] = epair_poly_exp(r, rc, pw)
+                elif ibasis == 2: phi[:, p] = epair_poly_gauss(r, rc, pw)
+                elif ibasis == 3: phi[:, p] = epair_smoothstep_pow(r, rc, pw)
+            return phi
+        else:
+            # Nonlinear basis: single function, width w
+            phi = np.zeros((len(r), 1))
+            if ibasis == -1:   phi[:, 0] = np.exp(-(r/w)**2)       # gaussian
+            elif ibasis == -2: phi[:, 0] = np.exp(-r/w)            # exponential
+            elif ibasis == -3:                                     # fcLorentz
+                u = np.clip(r/rc, 0, 1)
+                fc = np.where(u < 1.0, (1.0 - u*u)**2, 0.0)
+                phi[:, 0] = fc / (w*w + r**2)
+            return phi
+
+    def update_epair_plots(self):
+        """Update basis function and linear combination plots from current GUI state."""
+        if self.session is None: return
+        idx = self.combo_epair_basis.currentIndex()
+        rc = self.spin_epair_rc.value()
+        npow = self.spin_epair_npow.value()
+        r = np.linspace(0.01, rc * 1.2, 200)
+        ibasis = idx + 1 if idx < 3 else idx - 4  # epairBasisType
+        is_linear = ibasis > 0
+
+        # ── Basis functions plot
+        self.plot_epair_basis.clear()
+        colors = ['b', 'r', 'g', 'm']
+        w_default = 0.5  # default width for nonlinear basis plot
+        phi = self._eval_epair_basis(r, idx, rc, npow, w=w_default)
+        n_func = phi.shape[1]
+        for p in range(n_func):
+            label = f'p={p+2}' if is_linear else f'φ(r), w={w_default}'
+            self.plot_epair_basis.plot(r, phi[:, p], pen=pg.mkPen(colors[p % 4], width=1.5),
+                name=label)
+        self.plot_epair_basis.setLabel('bottom', 'r [Å]')
+        self.plot_epair_basis.setLabel('left', 'φ(r)')
+
+        # ── Linear combination plot (per epair type, using DOF spin values as coefs)
+        self.plot_epair_combo.clear()
+        if not self.type_param_spins: return
+        tr = self.session.fit.typeREQs
+        for ityp, spins in self.type_param_spins.items():
+            name = self.session.fit.getAtomTypeName(ityp)
+            tinfo = None
+            for t in self.session.get_present_types():
+                if t['ityp'] == ityp: tinfo = t; break
+            if tinfo is None: continue
+            if 'E' not in name and 'epair' not in name.lower(): continue
+            if is_linear:
+                coefs = np.array([s.value() for s in spins[:npow]])  # REQH = linear coefficients
+                phi = self._eval_epair_basis(r, idx, rc, npow)
+                combo = phi @ coefs
+            else:
+                w = float(tr[ityp][0])    # R = width
+                H = float(tr[ityp][3])    # H = amplitude
+                phi = self._eval_epair_basis(r, idx, rc, npow, w=w)
+                combo = H * phi[:, 0]
+            self.plot_epair_combo.plot(r, combo, pen=pg.mkPen(colors[ityp % 4], width=1.5),
+                name=f'{name}')
+
+    def _sync_epair_basis(self):
+        """Push current GUI epair basis settings to C++ so energy evaluation uses them."""
+        if self.session is None: return
+        idx = self.combo_epair_basis.currentIndex()
+        # Map dropdown index to epairBasisType: 0-2 → 1-3 (linear), 3-5 → -1 to -3 (nonlinear)
+        epairBasisType = idx + 1 if idx < 3 else idx - 4  # 0→1, 1→2, 2→3, 3→-1, 4→-2, 5→-3
+        rc = self.spin_epair_rc.value()
+        npow = self.spin_epair_npow.value()
+        fit.setEpairBasis(epairBasisType, npow)
+        fit.setLinearEpairCutoff(rc)
+
+    def _on_epair_basis_changed(self):
+        """Called when basis type/Rc/npow widgets change: sync to C++ and re-evaluate energy."""
+        self._sync_epair_basis()
+        self.trigger_update()
+
+    def run_fit_epairs(self):
+        """Run linear epair fit: set basis params, build normal equations, solve, update DOFs and plots."""
+        if self.session is None:
+            QMessageBox.warning(self, "No System", "Load a system first.")
+            return
+        idx = self.combo_epair_basis.currentIndex()
+        ibasis = idx + 1 if idx < 3 else idx - 4  # epairBasisType
+        if ibasis <= 0:
+            QMessageBox.warning(self, "Nonlinear Basis", "Linear fitting only works with polynomial basis (polyExp, polyGauss, smoothstep). Select a linear basis.")
+            return
+        rc = self.spin_epair_rc.value()
+        npow = self.spin_epair_npow.value()
+        prior = self.spin_epair_prior.value()
+
+        # Apply basis settings to C++
+        self._sync_epair_basis()
+
+        # Build normal equations
+        ATWA, ATWb, sumWB2 = fit.buildNormalEqs_Epair()
+        npar = ATWb.size
+        if npar == 0:
+            QMessageBox.warning(self, "No Pairs", "No epair-atom pairs found in samples.")
+            return
+        print(f"Linear epair fit: basis={ibasis} npow={npow} rc={rc} npar={npar} sumWB2={sumWB2:.6e}")
+
+        # Solve with diagonal prior
+        sol = linear_solve(ATWA, ATWb, prior=prior)
+        x = sol['x']
+        rss_info = rss_from_normal_eqs(x, ATWA, ATWb, sumWB2, npar)
+        print(f"  solved: RSS={rss_info['rss']:.6e} R²={1.0 - rss_info['rss']/sumWB2:.6f}")
+
+        # Map solution back to DOF spin boxes
+        # buildPairFits creates columns per (epairType, atomType) pair, each with npow slots
+        # We extract per-epair-type coefficients by averaging across atom types
+        self._apply_epair_solution(x, npow)
+
+        # Update plots
+        self.update_epair_plots()
+        self.trigger_update()  # re-evaluate energy surfaces
+
+        print(f"  epair coefficients applied to DOF spin boxes")
+
+    def _apply_epair_solution(self, x, npow):
+        """Map linear fit solution vector back to DOF spin boxes (R,E,Q,H = coefs for powers 1..npow).
+        Uses getPairFitsMapping to know which columns belong to which (epairType, atomType) pair.
+        Coefficients are averaged across atom types for each epair type."""
+        if self.session is None: return
+        mapping = fit.getPairFitsMapping()
+        if not mapping: return
+        # Group column ranges by epair type
+        te_cols = {}
+        for te, ta, col in mapping:
+            if te not in te_cols: te_cols[te] = []
+            te_cols[te].append((col, col + npow))
+        # Average coefficients per epair type and apply to DOF spin boxes
+        for te, col_ranges in te_cols.items():
+            coefs = np.zeros(npow)
+            for (s, e) in col_ranges:
+                coefs += x[s:e]
+            coefs /= len(col_ranges)
+            if te in self.type_param_spins:
+                spins = self.type_param_spins[te]
+                for p in range(min(npow, 4)):
+                    spins[p].blockSignals(True)
+                    spins[p].setValue(float(coefs[p]))
+                    spins[p].blockSignals(False)
+                name = self.session.fit.getAtomTypeName(te)
+                print(f"  {name} (type {te}): coefs={coefs}")
 
     def save_dofs(self):
         if self.session is None: return

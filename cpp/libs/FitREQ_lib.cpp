@@ -189,6 +189,50 @@ double evalSampleBaseAtoms(int isamp){
     return W.evalSampleBaseAtoms(isamp);
 }
 
+/// @brief Set epair basis type (>0: linear 1=polyExp,2=polyGauss,3=smoothstep; <0: nonlinear -1=gauss,-2=exp,-3=fcLorentz) and power/npow
+void setEpairBasis(int ibasis, int npow){
+    W.epairBasisType = ibasis;
+    W.epairBasisPow  = npow;
+}
+
+/// @brief Set cutoff distance Rc for linear epair basis functions
+void setLinearEpairCutoff(double rc){
+    W.linearEpairCutoff = rc;
+}
+
+/// @brief Generic streamed normal equations using selected epair basis; returns sumWB2
+double buildNormalEqs_Epair(int npar, double* ATWA, double* ATWb){
+    W.buildPairFits();
+    if(npar!=W.nPairCols){ printf("ERROR buildNormalEqs_Epair(): npar=%i expected=%i\n", npar, W.nPairCols); abort(); }
+    double sumWB2;
+    W.buildNormalEqs_Epair(ATWA, ATWb, sumWB2);
+    return sumWB2;
+}
+
+/// @brief Generic per-sample correction basis vector for parity testing
+void evalSampleCorrectionPhi_Epair(int isamp, int npar, double* phi){
+    W.evalSampleCorrectionPhi_Epair(isamp, phi, npar);
+}
+
+/// @brief Export pair fits mapping: for each active pair, write (te, ta, epairCol) into output arrays.
+/// Returns the number of active pairs.  Call after buildPairFits (e.g. after getNPairCols).
+int getPairFitsMapping(int* te_out, int* ta_out, int* col_out){
+    W.buildPairFits();
+    int n = 0;
+    for(int te=0; te<W.ntype; te++){
+        for(int ta=0; ta<W.ntype; ta++){
+            int col = W.pairFits[te*W.ntype + ta].epairCol;
+            if(col >= 0){
+                if(te_out) te_out[n] = te;
+                if(ta_out) ta_out[n] = ta;
+                if(col_out) col_out[n] = col;
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
 double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
     printf( "run(ialg=%i,iparallel=%i,imodel=%i,nstep=%6i,nsamp=%6i) bEvalJ=%i bWriteJ=%i bJ=%i \n", ialg, iparallel, W.imodel, nstep, W.samples.size(),  W.bEvalJ, W.bWriteJ, (W.bEvalJ&&(!W.bWriteJ)) );
     long t0 = getCPUticks();

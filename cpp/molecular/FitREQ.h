@@ -1,3 +1,54 @@
+/// === AUTO-DOC BEGIN ===
+/// @file FitREQ.h
+/// @brief Fitting non-covalent interaction parameters (R, E, Q, H) for molecular force fields
+///        with electron-pair (epair) short-range corrections, using both variational optimization
+///        and linear least-squares fitting of polynomial basis functions.
+///
+/// **Physical model.** Each atom type has a Quat4d REQH = (R, E, Q, H) parameter vector:
+/// - **R** = van der Waals radius (sum gives pair equilibrium distance R0 = Ri + Rj)
+/// - **E** = well depth (product gives pair well depth E0 = Ei * Ej)
+/// - **Q** = partial charge (Coulomb interaction Q*Qj/r)
+/// - **H** = H-bond / softness correction (product Hi*Hj modifies the Morse well shape)
+///
+/// The baseline pair energy is Morse + Coulomb: E = E0*[(1+H)*e² - 2e] + Qi*Qj*C/r,
+/// where e = exp(-kMorse*(r-R0)). Electron pairs are virtual sites placed at distance
+/// Lepairs from their host atom along the bond direction; they carry charge Qep and
+/// interact with real atoms on the opposing fragment via Coulomb + short-range (SR) terms.
+///
+/// **Two classes of epair SR correction.** The sign of `epairBasisType` selects which:
+/// - **> 0 (linear):** Polynomial basis φ_p(r) = f(r)^(p+2), p = 0..npow-1.
+///   REQH components are *linear coefficients* — amenable to linear least-squares fitting
+///   via streamed normal equations (A^T W A, A^T W b). Powers start at 2 for C1 continuity
+///   at the cutoff Rc: both f(Rc) = 0 and f'(Rc) = 0, so the correction vanishes smoothly.
+/// - **< 0 (nonlinear):** Width-dependent functions (Gaussian, exponential, fcLorentz).
+///   REQH.x = width w, REQH.w = amplitude factor H (product with partner's w gives total H).
+///   The width w is a *nonlinear* parameter — cannot be fitted by linear least squares.
+///   These are the legacy getSR/getSR2 functions, preserved for backward compatibility
+///   and variational optimization (gradient descent on w and H).
+///
+/// **Key design decision: REQH dual semantics.** The same Quat4d array carries different
+/// physical meaning depending on epairBasisType. For linear basis, REQH = [c0, c1, c2, c3]
+/// are polynomial coefficients. For nonlinear, REQH = [w, _, _, H] where w is the decay
+/// width and H is the amplitude. This avoids separate parameter arrays but requires
+/// the caller to know which mode is active. The branching happens in getEpairSR() and
+/// in the derivative accumulation at each call site.
+///
+/// **imodel dispatch.** imodel selects the energy evaluation function:
+/// - imodel=2: MorseQH2 (no epair SR, epairs only contribute Coulomb)
+/// - imodel=5: MorseQ_SR (epair SR corrections via getEpairSR, used for GUI visualization)
+/// - imodel=3,6: LJ variants with SR. The _SR suffix marks functions that handle epairs.
+///
+/// **Caveat: getEs(bDOFtoTypes=False).** When calling from Python with bDOFtoTypes=False,
+/// typeREQs is used directly without syncing from the DOF array. This means Python code
+/// must write to typeREQs (via setTypeToDOFs or direct array assignment) before calling
+/// getEs, otherwise stale parameters are used. The GUI's evaluate() method does this.
+///
+/// **Caveat: H sign convention.** H = REQi.w * REQj.w is clamped to ≤ 0 (attractive only).
+/// The factor sH = (H < 0 ? 1 : 0) gates the H-derivative, so if either partner has w=0,
+/// the H correction vanishes entirely. For nonlinear epair basis, this means both the
+/// epair type AND the atom type must have nonzero w for any SR correction to appear.
+/// === AUTO-DOC END ===
+
 #ifndef FitREQ_h
 #define FitREQ_h
 
@@ -19,16 +70,6 @@
 //#define IF_DEBUG 1 
 //#include "OptRandomWalk.h"
 
-
-/**
- * Saves the coordinates of composite system comprising atoms stored in two systems A and B to a file in XYZ format. 
- * 
- * @param fname The name of the file to save the coordinates to.
- * @param A A pointer to the Atoms object containing the coordinates of the first set of atoms.
- * @param B A pointer to the Atoms object containing the coordinates of the second set of atoms.
- * @param comment An optional comment to include in the file.
- * @param mode The mode in which to open the file. Defaults to "w".
- */
 void savexyz(const char* fname, Atoms* A, Atoms* B, const char* comment=0, const char* mode="w" ){ 
     FILE* fout = fopen( fname, mode);
     if(fout==0){ printf("cannot open '%s' \n", fname ); exit(0);}
@@ -42,16 +83,9 @@ void savexyz(const char* fname, Atoms* A, Atoms* B, const char* comment=0, const
     fclose(fout);
 }
 
-/**
- * Applies a rigid transformation to an array of 3D points.
- * @param shift The translation vector to be applied to each point after the rotation.
- * @param unshift The optional vector to be subtracted from each point before the rotation (i.e. the center of rotation, and the inverse of the shift).
- * @param dir The direction vector for cosntructing the rotation matrix.
- * @param up The up vector for cosntructing the rotation matrix.
- * @param n The number of points in the input array.
- * @param pin The input array of 3D points.
- * @param pout The output array of 3D points after the transformation.
- */
+/// Rigid transform: rotate around `unshift` then translate by `shift`.
+/// Used to place fragment B at a given distance/angle relative to fragment A
+/// when generating rigid-body scan samples.
 void rigid_transform( Vec3d shift, Vec3d* unshift, Vec3d dir, Vec3d up, int n, Vec3d* pin, Vec3d* pout ){ 
     Mat3d M;
     M.c=dir;
@@ -66,6 +100,8 @@ void rigid_transform( Vec3d shift, Vec3d* unshift, Vec3d dir, Vec3d up, int n, V
     }
 }
 
+/// Legacy exponential SR: E = H * exp(-r/w). Nonlinear in w — used when epairBasisType = -2.
+/// This is the original epair short-range correction before the linear polynomial basis.
 inline double getSR( double r, double Hij, double w, double& dEdH, double& dEdw ){
     double iw = 1.0/w;
     double u  = r*iw; 
@@ -80,6 +116,8 @@ inline double getSR( double r, double Hij, double w, double& dEdH, double& dEdw 
     // }
 }
 
+/// Legacy Gaussian SR: E = H * exp(-(r/w)²). Nonlinear in w — used when epairBasisType = -1.
+/// This was the default epair correction before the linear polynomial basis was introduced.
 inline double getSR2( double r, double Hij, double w, double& dEdH, double& dEdw ){
     //printf( "getSR2();" );
     double iw = 1.0/w;
@@ -163,17 +201,36 @@ struct AddedData{
 // ====   class    FitREQ       ====
 // =================================
 
-/**
- * @class FitREQ
- * @brief Class for fitting non-colvalent interaction parameters (like Lenard-Jonnes, Charge, Hydrogen Bond-correction) of a system of atoms to a set of training examples.
- * 
- * This class contains various arrays and variables for fitting parameters of a molecular system to a set of training examples.
- * It includes arrays for storing the parameters of each atom type, regularization parameters, and stiffness parameters.
- * It also includes arrays for storing the degrees of freedom (DOFs) of the system, as well as temporary arrays for accumulation of derivatives.
- * Additionally, it includes arrays for decomposition of energy components and arrays for storing the poses of the system.
- * 
- * The class provides methods for initializing the types of atoms, setting the system, setting rigid samples, and evaluating the derivatives of the system.
- */
+/// @class FitREQ
+/// @brief Fitting non-covalent interaction parameters (REQH) for molecular force fields
+///        with electron-pair corrections, supporting both variational and linear-least-squares optimization.
+///
+/// **Architecture.** The class maintains a global state machine: atom types are loaded once,
+/// then training samples (rigid-body scan frames) are loaded as Atoms objects. Each sample
+/// has two fragments (atoms[0..n0) and atoms[n0..natoms)) with cross-fragment pair interactions.
+/// Electron pairs are virtual sites appended after real atoms; their host is tracked by
+/// AddedData::host[i] ≥ 0.
+///
+/// **Two optimization pathways.**
+/// - **Variational (gradient descent):** evalSample() computes E and dE/dREQH for all atoms,
+///   accumulated into fREQs. The optimizer (damped velocity Verlet) moves DOFs along -fREQs.
+///   Works for both linear and nonlinear basis types, since getEpairSR returns dE/dcoef
+///   regardless of whether the coefficient is a linear polynomial weight or a nonlinear width.
+/// - **Linear least-squares:** buildNormalEqs_Epair() streams the normal equations
+///   A^T W A x = A^T W b without ever forming the design matrix A. Each sample contributes
+///   a phi vector (basis evaluations at epair-atom distances) and a residual b = Eref - Ebase.
+///   Only works for linear basis (epairBasisType > 0). The solution x gives optimal coefficients
+///   that are then written back to typeREQs as the epair type's REQH components.
+///
+/// **DOF ↔ typeREQs bidirectional mapping.** DOFs are the free variables the optimizer moves;
+/// typToREQ[ityp] maps each type to 4 DOF indices (or -1 if frozen). DOFsToTypes() pushes
+/// DOF values into typeREQs; typesToDOFs() pulls typeREQs back into DOFs. The Python GUI
+/// bypasses this by writing typeREQs directly (bDOFtoTypes=False), which is faster for
+/// interactive parameter sweeping but means DOFs and typeREQs can diverge.
+///
+/// **Regularization.** Each DOF has a harmonic restoring potential (K0 at x0, Klo at xlo,
+/// Khi at xhi) to keep parameters physical. This is added to the variational force, not
+/// to the linear fit — the linear fit uses a diagonal Tikhonov prior instead.
 class FitREQ { public:
     
     //NBFF* nbff;
@@ -266,7 +323,9 @@ class FitREQ { public:
     //double kMorse          = 1.7;
     double kMorse            = 1.8;
     double Lepairs           = 1.0;
-    double linearEpairCutoff = 3.0;
+    double linearEpairCutoff = 3.0;   ///< Rc: cutoff radius for polynomial basis. Beyond Rc, φ=0 (compact support).
+    int epairBasisType = 1;  ///< Sign selects basis class: >0 = linear polynomial (1=polyExp, 2=polyGauss, 3=smoothstep), <0 = nonlinear width-dependent (-1=gauss, -2=exp, -3=fcLorentz)
+    int epairBasisPow  = 2;  ///< Linear: number of basis functions (powers 2..npow+1). Nonlinear: unused (single function).
     
 
     // check pairwise repulsion betwee atoms within one sample
@@ -980,6 +1039,27 @@ void setTypeToDOFs(int i, Quat4d REQ ){ typeREQs[i]=REQ; typeToDOFs(i); }
 
 //void clean_fs(int n){ for(int i=0; i<n; i++){fs[i]=Quat4dZero;} }
 
+/// @brief Prepare per-atom positions (apos) and charges (Qs) for energy evaluation.
+///
+/// This function is called at the start of every evalSample / evalExampleDerivs_* call.
+/// It does two non-obvious things:
+///
+/// **1. Charge redistribution.** When bUpdateHostCharge=true, the epair's charge Qep
+/// is subtracted from the host atom's charge: Qs[host] -= Qep. This ensures charge
+/// conservation — the total charge of (host + epair) equals the original host charge.
+/// Without this, adding epairs would artificially increase the total system charge.
+///
+/// **2. Virtual site placement.** Each epair is a virtual site placed at distance
+/// Lepairs from its host atom along the bond direction (ad->dirs[j]):
+///   apos[epair] = apos[host] + dir * Lepairs
+/// If bEpairDistByType=true, Lepairs is replaced by typeREQs[epairType].w, allowing
+/// per-type epair distances. The direction vector comes from the molecular geometry
+/// (e.g., along the O-H bond for water lone pairs).
+///
+/// **Caveat: buseTypeQ.** When true, charges come from typeREQs (type-based) rather
+/// than from the XYZ file (per-atom). Fitted charges (via DOFs) override both.
+/// The GUI uses buseTypeQ=false (per-atom charges from XYZ), while the GPU path
+/// defaults to buseTypeQ=true.
 __attribute__((hot))
 void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
     //printf( "FillTempArrays() bEpairs=%i \n", bEpairs );
@@ -1050,22 +1130,110 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
     }
 }
 
-/// @brief Finite-support epair basis: R4blob envelope × Lorentzian, 2 functions per epair–atom pair
-/// phi[0] = (1-u²)²  (compact blob),  phi[1] = (1-u²)²/(w²+r²)  (blob × Lorentzian)
-/// Vanishes at r>=rc.  w is the epair type's R parameter (width).
-struct Basis_EpairR4blobLorentz{
-    static constexpr int nEpair = 2;
+// ════════════════════════════════════════════════════════════════
+// Epair basis function structs (for linear least-squares fitting)
+// ════════════════════════════════════════════════════════════════
+/// All linear polynomial basis functions share the same iterative evaluation:
+///   φ_0 = f²,  φ_1 = f³,  φ_2 = f⁴,  ...  φ_p = f^(p+2)
+/// where f(r) is a dimensionless envelope function with f(Rc) = 0 and f'(Rc) = 0.
+/// Starting at power 2 (not 1) ensures C1 continuity at the cutoff Rc:
+/// both φ and dφ/dr vanish at r = Rc, so the correction turns on/off smoothly.
+///
+/// The structs below differ only in the choice of f(r):
+/// - polyExp:    f = 1 - r/Rc           (linear decay, approximates exp(-r/w))
+/// - polyGauss:  f = 1 - (r/Rc)²        (quadratic decay, approximates Gaussian)
+/// - smoothstep: f = 1 - 3u² + 2u³      (Hermite smoothstep, C1 by construction)
+///
+/// Note: R4blob = polyGauss (both use 1-(r/Rc)²), so R4blob is redundant and removed.
+/// Note: smoothstep's f is already C1, so φ_0 = f (not f²) suffices for C1 at Rc.
+///       For polyExp and polyGauss, f itself is only C0 at Rc, so φ_0 = f² is needed.
+
+/// @brief polyExp: (1-r/rc)^p for p=2..(npow+1) — polynomial approximation of exponential (C1 continuous at Rc)
+struct Basis_EpairPolyExp{
+    int nEpair;
     double rc;
-    Basis_EpairR4blobLorentz(double rc_) : rc(rc_){}
+    Basis_EpairPolyExp(double rc_, int npow_) : rc(rc_), nEpair(npow_){}
     inline void evalEpair(double r, double w, double* phi, int col)const{
         const double u = r/rc;
         if(u>=1.0) return;
-        const double f = 1.0-u*u;
-        const double fc = f*f;
-        phi[col  ] += fc;
-        phi[col+1] += fc/(w*w+r*r);
+        double f = 1.0-u;
+        double fp = f;  // start at power 2
+        for(int p=0; p<nEpair; p++){ if(p>0) fp *= f; phi[col+p] += fp; }
     }
 };
+
+/// @brief polyGauss: (1-(r/rc)^2)^p for p=2..(npow+1) — polynomial approximation of gaussian (C1 continuous at Rc)
+/// Note: R4blob is the same as polyGauss, so it is redundant and removed.
+struct Basis_EpairPolyGauss{
+    int nEpair;
+    double rc;
+    Basis_EpairPolyGauss(double rc_, int npow_) : rc(rc_), nEpair(npow_){}
+    inline void evalEpair(double r, double w, double* phi, int col)const{
+        const double u = r/rc;
+        if(u>=1.0) return;
+        double f = 1.0-u*u;
+        double fp = f;  // start at power 2
+        for(int p=0; p<nEpair; p++){ if(p>0) fp *= f; phi[col+p] += fp; }
+    }
+};
+
+/// @brief smoothstep: smoothstep_down(r,0,rc)^p for p=2..(npow+1) (C1 continuous at Rc)
+struct Basis_EpairSmoothstep{
+    int nEpair;
+    double rc;
+    Basis_EpairSmoothstep(double rc_, int npow_) : rc(rc_), nEpair(npow_){}
+    inline void evalEpair(double r, double w, double* phi, int col)const{
+        const double u = r/rc;
+        if(u>=1.0) return;
+        const double ss = 1.0 - u*u*(3.0-2.0*u);
+        double fp = ss;  // start at power 2
+        for(int p=0; p<nEpair; p++){ if(p>0) fp *= ss; phi[col+p] += fp; }
+    }
+};
+
+/// @brief fcLorentz: (1-(r/rc)^2)^2 * 1/(w^2+r^2) — nonlinear, width w cannot be linearly fitted
+struct Basis_EpairFcLorentz{
+    double rc;
+    Basis_EpairFcLorentz(double rc_) : rc(rc_){}
+    inline double eval(double r, double w) const {
+        const double u = r/rc;
+        if(u>=1.0) return 0.0;
+        double f = 1.0-u*u;
+        return f*f / (w*w + r*r);
+    }
+};
+
+/// @brief Return number of epair basis functions per type pair. Linear: npow (powers 2..npow+1). Nonlinear: 1 (single function).
+int getNEpair()const{ return (epairBasisType > 0) ? epairBasisPow : 1; }
+/// @brief True if current epairBasisType is a linear (polynomial) basis that can be linearly fitted.
+bool isLinearEpairBasis()const{ return epairBasisType > 0; }
+
+// ════════════════════════════════════════════════════════════════
+// Linear least-squares epair fitting (streamed normal equations)
+// ════════════════════════════════════════════════════════════════
+/// The linear fitting pipeline works as follows:
+///
+/// 1. **buildPairFits()** — scans all samples to discover which (epairType, atomType)
+///    pairs actually appear in epair–atom interactions. Each unique pair gets a
+///    contiguous block of `getNEpair()` columns in the design matrix. The mapping is
+///    symmetric: pairFits[te*ntype+ta] == pairFits[ta*ntype+te] (same column block),
+///    because the epair correction E(r) depends only on the distance, not on which
+///    fragment the epair belongs to.
+///
+/// 2. **evalSampleBaseAtoms()** — computes the baseline Morse+Coulomb energy using
+///    only real atoms (skipping epairs). This is E_base = Σ_{i∈real, j∈real} E_Morse(i,j).
+///    The residual target for linear fitting is b = E_ref - E_base, which represents
+///    the portion of the reference energy that the epair corrections must account for.
+///
+/// 3. **evalSampleCorrectionPhi()** — evaluates the basis vector φ[npar] for one sample.
+///    Only epair–atom cross-fragment pairs contribute (bEpi ≠ bEpj); atom–atom and
+///    epair–epair pairs are skipped. Each (te, ta) pair writes its φ values into
+///    the appropriate column block of the flat φ array.
+///
+/// 4. **buildNormalEqs()** — streams over all samples, accumulating A^T W A and A^T W b
+///    without ever forming the full design matrix A. This is memory-efficient: O(npar²)
+///    storage instead of O(nsamp × npar). Weights from weights[] downweight samples
+///    with high model energy (over-repulsive configurations).
 
 /// @brief Scan all samples and assign contiguous epair correction column offsets per (epairType, atomType) pair
 void buildPairFits(){
@@ -1076,7 +1244,6 @@ void buildPairFits(){
         for(int i=0; i<atoms->natoms; i++){
             if(adata->host[i]<0) continue;
             const int te = atoms->atypes[i];
-            if(typToREQ[te].w<0) continue;
             for(int j=0; j<atoms->natoms; j++){
                 if(adata->host[j]>=0) continue;
                 const int ta = atoms->atypes[j];
@@ -1084,7 +1251,7 @@ void buildPairFits(){
                 if(fit.epairCol>=0) continue;
                 fit.epairCol = nPairCols;
                 pairFits[ta*ntype + te] = fit;
-                nPairCols += Basis_EpairR4blobLorentz::nEpair;
+                nPairCols += getNEpair();
             }
         }
     }
@@ -1175,20 +1342,63 @@ void buildNormalEqs(double* ATWA, double* ATWb, double& sumWB2, const Basis& bas
     for(int p=0; p<npar; p++) for(int q=0; q<p; q++) ATWA[q*npar+p]=ATWA[p*npar+q];
 }
 
-/// @brief Convenience wrapper: rebuild pairFits then buildNormalEqs with Basis_EpairR4blobLorentz
+/// @brief Convenience wrapper: rebuild pairFits then buildNormalEqs with polyGauss (backward compat for old R4blobLorentz name)
 void buildNormalEqs_EpairR4blobLorentz(double* ATWA, double* ATWb, double& sumWB2){
     buildPairFits();
-    buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairR4blobLorentz(linearEpairCutoff));
+    buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow));
 }
 
-/// @brief Per-sample phi for parity testing — rebuilds pairFits, checks npar, delegates to template
+/// @brief Per-sample phi for parity testing — rebuilds pairFits, checks npar, delegates to template (backward compat)
 void evalSampleCorrectionPhi_EpairR4blobLorentz(int isamp, double* phi, int npar){
     buildPairFits();
     if(npar!=nPairCols){ printf("ERROR evalSampleCorrectionPhi: npar=%i expected=%i\n", npar, nPairCols); abort(); }
-    evalSampleCorrectionPhi(isamp, Basis_EpairR4blobLorentz(linearEpairCutoff), phi, npar);
+    evalSampleCorrectionPhi(isamp, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow), phi, npar);
 }
 
-__attribute__((hot)) 
+/// @brief Generic dispatcher: build normal equations using the selected linear epairBasisType (>0 only)
+void buildNormalEqs_Epair(double* ATWA, double* ATWb, double& sumWB2){
+    buildPairFits();
+    switch(epairBasisType){
+        case 1: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyExp(linearEpairCutoff, epairBasisPow)); break;
+        case 2: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow)); break;
+        case 3: buildNormalEqs(ATWA, ATWb, sumWB2, Basis_EpairSmoothstep(linearEpairCutoff, epairBasisPow)); break;
+        default: printf("ERROR buildNormalEqs_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort();
+    }
+}
+
+/// @brief Generic dispatcher: per-sample phi using the selected linear epairBasisType (>0 only)
+void evalSampleCorrectionPhi_Epair(int isamp, double* phi, int npar){
+    buildPairFits();
+    if(npar!=nPairCols){ printf("ERROR evalSampleCorrectionPhi_Epair: npar=%i expected=%i\n", npar, nPairCols); abort(); }
+    switch(epairBasisType){
+        case 1: evalSampleCorrectionPhi(isamp, Basis_EpairPolyExp(linearEpairCutoff, epairBasisPow), phi, npar); break;
+        case 2: evalSampleCorrectionPhi(isamp, Basis_EpairPolyGauss(linearEpairCutoff, epairBasisPow), phi, npar); break;
+        case 3: evalSampleCorrectionPhi(isamp, Basis_EpairSmoothstep(linearEpairCutoff, epairBasisPow), phi, npar); break;
+        default: printf("ERROR evalSampleCorrectionPhi_Epair: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort();
+    }
+}
+
+/// @brief Main energy+gradient evaluation for one sample — dispatches to the model selected by `imodel`.
+///
+/// The `imodel` integer selects which pair-energy function evaluates cross-fragment interactions:
+/// - **imodel=1**: LJQH2 (Lennard-Jones + Coulomb + H-bond, no epair SR)
+/// - **imodel=2**: MorseQH2 (Morse + Coulomb + H-bond, no epair SR) — epairs contribute only Coulomb
+/// - **imodel=3**: LJQH2_SR (LJ + Coulomb + epair SR via getEpairSR)
+/// - **imodel=5**: MorseQ_SR (Morse + Coulomb + epair SR via getEpairSR) — **GUI default**
+/// - **imodel=6**: LJr8QH2_SR (LJ with r⁸ repulsion + epair SR)
+///
+/// The **_SR** suffix marks functions that call getEpairSR() for epair short-range corrections.
+/// Without _SR, epairs only interact via Coulomb (Q/r) — their SR correction is absent.
+/// This is why the GUI must use imodel=5 (not 2) to visualize epair basis function effects.
+///
+/// **Fragment split.** Each sample has atoms[0..n0) = fragment J (inner loop, j) and
+/// atoms[n0..natoms) = fragment I (outer loop, i). Only cross-fragment pairs (i ∈ I, j ∈ J)
+/// are evaluated — intra-fragment interactions are zero (rigid fragments).
+///
+/// **bEvalJ / bWriteJ.** If bEvalJ=true, derivatives w.r.t. fragment J atoms are also computed.
+/// If bWriteJ=true, those derivatives are accumulated into dEdREQs (the J-side force array).
+/// When both are true, bJ = false (derivatives computed but not written — used for error checking).
+__attribute__((hot))
 double evalSample( int isamp, const Atoms* atoms, double wi, Quat4d* fREQs ) const {
     //printf( "evalSample() isamp: %i imodel: %i buseTypeQ: %i \n", isamp, imodel, buseTypeQ );
     //double wi   = (weights)? weights[isamp] : 1.0; 
@@ -1794,8 +2004,128 @@ static double evalExampleDerivs_LJQH2_corr( int i0, int ni, int j0, int nj, int*
     }
     return Etot;
 }
+
+/// @brief Unified epair short-range correction evaluator — dispatches between linear and nonlinear basis.
+///
+/// **Mathematical form.**
+///
+/// *Linear (epairBasisType > 0):*  E(r) = Σ_p c_p · φ_p(r),  where φ_p = f^(p+2)
+///   - f is a dimensionless envelope: polyExp → (1-u), polyGauss → (1-u²), smoothstep → (1-3u²+2u³)
+///   - u = r/Rc, compact support: φ = 0 for r ≥ Rc
+///   - Powers start at 2 for C1 continuity at Rc (see basis struct docs above)
+///   - The iterative scheme: fp ← f² (or f for smoothstep), then fp *= f each iteration
+///   - dE/dc_p = φ_p(r) — these are the variational derivatives used by both the optimizer
+///     and the linear least-squares normal equations (φ_p is the "design matrix row")
+///
+/// *Nonlinear (epairBasisType < 0):*  E(r) = H · g(r, w)
+///   - g depends on width w = coefs[0] = REQH.x: gauss → exp(-(r/w)²), exp → exp(-r/w), fcLorentz → (1-u²)²/(w²+r²)
+///   - H = amplitude = product of both partners' REQH.w (passed in as 3rd arg)
+///   - dE/dw → dEdcoef[0] (maps to fREQs.x = R component = width derivative)
+///   - dE/dH → dEdcoef[3] (maps to fREQs.w = H component = amplitude derivative)
+///   - The width w is a *nonlinear* parameter: ∂E/∂w is not a simple basis function evaluation,
+///     so these types cannot be used with buildNormalEqs_Epair (linear fitting). They require
+///     variational optimization (gradient descent on w and H via fREQs).
+///
+/// **Why the same function handles both.** The call sites in evalExampleDerivs_*_SR branch
+/// on epairBasisType > 0 to decide how to accumulate derivatives into fREQs:
+/// - Linear: fREQi.array[p] += -dEdcoef[p]  (each REQH component is an independent coefficient)
+/// - Nonlinear: fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH  (width and amplitude)
+/// This keeps the energy evaluation unified while respecting the different physical meaning of REQH.
+///
+/// **Caveat: smoothstep starts at f¹, not f².** The smoothstep function f = 1-3u²+2u³ is
+/// already C1 at u=1 (both f and f' vanish), so φ_0 = f¹ provides C1 continuity.
+/// For polyExp and polyGauss, f is only C0 (f'=0 but f''≠0 at Rc is irrelevant — f'≠0 at Rc
+/// for polyExp), so φ_0 = f² is needed. This is why the switch sets fp differently per type.
+///
+/// @param r distance between epair and atom
+/// @param coefs linear: REQH.array[0..npow-1] = polynomial coefficients; nonlinear: coefs[0] = width w
+/// @param H amplitude (nonlinear only): typically REQi.w * REQj.w, clamped ≤ 0
+/// @param dEdcoef output: linear → dE/dc_p = φ_p; nonlinear → [0]=dE/dw, [3]=dE/dH
+/// @return E_epair contribution to pair energy
+inline double getEpairSR( double r, const double* coefs, double H, double* dEdcoef )const{
+    if( epairBasisType > 0 ) {
+        // --- Linear polynomial basis: shared iterative scheme ---
+        const int npow = epairBasisPow;
+        const double rc = linearEpairCutoff;
+        const double u = r/rc;
+        if(u>=1.0){ for(int p=0;p<npow;p++) dEdcoef[p]=0.0; return 0.0; }
+        double f;
+        double fp;  // start at power 2
+        switch(epairBasisType){
+            case 1:  f = 1.0 - u;               fp=f*f;   break;  // polyExp
+            case 2:  f = 1.0 - u*u;             fp=f*f;   break;  // polyGauss
+            case 3:  f = 1.0 - u*u*(3.0-2.0*u); fp=f;     break;  // smoothstep
+            default: { for(int p=0;p<npow;p++) dEdcoef[p]=0.0; return 0.0; }
+        }
+        double E = 0.0;
+        for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=f; }
+        return E;
+    } else {
+        // --- Nonlinear basis: width w = coefs[0], amplitude H ---
+        const double w = coefs[0];
+        for(int p=0;p<4;p++) dEdcoef[p]=0.0;
+        double dEdH, dEdw;
+        double E = 0.0;
+        switch(epairBasisType){
+            case -1: { // gaussian (getSR2): H * exp(-(r/w)^2)
+                double iw = 1.0/w; double u = r*iw;
+                dEdH = exp(-u*u);
+                dEdw = dEdH * 2.0*u*u*iw * H;
+                E = H * dEdH;
+            } break;
+            case -2: { // exponential (getSR): H * exp(-r/w)
+                double iw = 1.0/w; double u = r*iw;
+                dEdH = exp(-u);
+                dEdw = dEdH * u*iw * H;
+                E = H * dEdH;
+            } break;
+            case -3: { // fcLorentz: (1-(r/rc)^2)^2 * 1/(w^2+r^2) * H
+                const double rc = linearEpairCutoff;
+                const double u = r/rc;
+                if(u>=1.0) return 0.0;
+                double f = 1.0-u*u; double fc = f*f;
+                double lor = 1.0/(w*w + r*r);
+                double phi = fc * lor;
+                E = H * phi;
+                // dE/dH = phi
+                dEdH = phi;
+                // dE/dw = H * fc * (-2w) / (w^2+r^2)^2
+                dEdw = H * fc * (-2.0*w) / ((w*w+r*r)*(w*w+r*r));
+            } break;
+            default: return 0.0;
+        }
+        dEdcoef[0] = dEdw;   // dE/dw -> fREQs.x (R component = width)
+        dEdcoef[3] = dEdH;   // dE/dH -> fREQs.w (H component = amplitude)
+        return E;
+    }
+}
     
-__attribute__((hot)) 
+/// @brief Cross-fragment LJ + Coulomb + epair SR energy with variational derivatives.
+///
+/// This is one of three _SR functions (LJQH2_SR, MorseQ_SR, LJr8QH2_SR) that share
+/// the same epair branching structure. They differ only in the atom–atom pair energy
+/// (LJ vs Morse vs LJ-r8) — the epair correction path is identical:
+///
+/// **Three-way branch per pair (i, j):**
+/// - **bEpi (i is epair):** Eij += getEpairSR(r, REQi.array, H, dEdcoef).
+///   Derivatives go to fREQi (the epair's own force accumulator).
+///   - Linear: fREQi.array[p] += -dEdcoef[p]  (each coefficient gets its own gradient)
+///   - Nonlinear: fREQi.x += -dEdcoef[0]  (width), fREQi.w += -dEdcoef[3] * REQj.w * sH  (amplitude)
+/// - **bEpj (j is epair):** Same but with REQj, and derivatives go to dEdREQs[j] (if bWJ).
+///   The amplitude derivative is scaled by REQi.w (the partner's amplitude factor).
+/// - **Neither is epair:** Standard atom–atom LJ/Morse + Coulomb. No epair correction.
+///
+/// **H sign convention.** H = REQi.w * REQj.w is clamped to ≤ 0 (attractive only).
+/// sH = (H < 0) ? 1 : 0 gates the H-derivative. If either partner has w=0, H=0 and
+/// the entire H-dependent correction vanishes. This is by design: H-bond corrections
+/// should only appear when both partners participate.
+///
+/// **Caveat: epair–epair pairs are skipped.** When both bEpi and bEpj are true,
+/// the pair falls through to the "neither is epair" branch, which computes LJ/Morse
+/// using the epair's REQH parameters. This means epair–epair interactions use the
+/// base potential, not getEpairSR. This is intentional — epair corrections model
+/// the epair–real-atom interaction, not epair–epair.
+__attribute__((hot))
 double evalExampleDerivs_LJQH2_SR( int i0, int ni, int j0, int nj, int*  types, Vec3d* ps, Quat4d* typeREQs, double* Qs, int* host, Quat4d* dEdREQs )const{
     //printf("evalExampleDerivs_LJQH2_SR() i0: %i ni: %i j0: %i nj: %i \n", i0, ni, j0, nj );
     // this differes form evalExampleDerivs_LJQH2() in that it uses short range corrections for electron pairs
@@ -1845,13 +2175,16 @@ double evalExampleDerivs_LJQH2_SR( int i0, int ni, int j0, int nj, int*  types, 
             //     Eij += getSR( r, H, w, dE_dH, dE_dw );
             
             if( bEpi ){  
-                Eij += getSR2( r, H, REQi.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                dEdREQs[i].x += -dE_dw;
+                // epair SR correction
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQi.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
+                else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
             }else if( bEpj ){
-                Eij += getSR2( r, H, REQj.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                if( bWJ )dEdREQs[j].x += -dE_dw;
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQj.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
+                else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
             }else{
                 const double u   = R0/r;
                 const double u3  = u*u*u;
@@ -1928,13 +2261,16 @@ double evalExampleDerivs_LJr8QH2_SR( int i0, int ni, int j0, int nj, int*  types
             double dE_dw  = 0.0;
             const bool bEpj = jh>=0;            
             if( bEpi ){  
-                Eij += getSR2( r, H, REQi.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                dEdREQs[i].x += -dE_dw;
+                // epair SR correction
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQi.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
+                else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
             }else if( bEpj ){
-                Eij += getSR2( r, H, REQj.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                if( bWJ )dEdREQs[j].x += -dE_dw;
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQj.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
+                else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
             }else{
                 const double u   = R0*ir;
                 const double u2  = u  * u;
@@ -2013,13 +2349,16 @@ double evalExampleDerivs_MorseQ_SR( int i0, int ni, int j0, int nj, int*  types,
             const bool bEpj = jh>=0;
             
             if( bEpi ){  
-                Eij += getSR2( r, H, REQi.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                dEdREQs[i].x += -dE_dw;
+                // epair SR correction
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQi.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ for(int p=0;p<epairBasisPow;p++) fREQi.array[p] += -dEdcoef[p]; }
+                else { fREQi.x += -dEdcoef[0]; fREQi.w += -dEdcoef[3] * REQj.w * sH; }
             }else if( bEpj ){
-                Eij += getSR2( r, H, REQj.x, dE_dH, dE_dw );
-                dE_dH*=-1.0;
-                if( bWJ )dEdREQs[j].x += -dE_dw;
+                double dEdcoef[4] = {0,0,0,0};
+                Eij += getEpairSR( r, REQj.array, H, dEdcoef );
+                if( epairBasisType > 0 ){ if( bWJ ){ for(int p=0;p<epairBasisPow;p++) dEdREQs[j].array[p] += -dEdcoef[p]; } }
+                else { if( bWJ ){ dEdREQs[j].x += -dEdcoef[0]; dEdREQs[j].w += -dEdcoef[3] * REQi.w * sH; } }
             }else{
                 const double e       = exp( -alpha * ( r - R0 ) );
                 const double e2      = e * e;

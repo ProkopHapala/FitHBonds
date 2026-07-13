@@ -1,5 +1,40 @@
+# === AUTO-DOC BEGIN ===
 """Backend for FitREQ data I/O, grid operations, and session management.
-No Qt, no pyqtgraph — importable from scripts, tests, other GUIs."""
+No Qt, no pyqtgraph — importable from scripts, tests, other GUIs.
+
+This module bridges the C++ FitREQ library (pyBall.FitREQ) with Python-side
+data handling. It handles three concerns that the C++ side does not:
+
+**1. XYZ scan file parsing.** The C++ loadXYZ() reads atomic coordinates and
+reference energies, but does not expose the scan geometry (which frame corresponds
+to which angle/distance). The parser extracts (E, r, angle) from XYZ comment
+headers using regex, detects angular scanlines by monitoring r resets (r decreases
+when a new angular sweep starts), and reshapes the flat frame list into a 2D
+grid V[angle, distance]. The grid is sorted by angle and shifted so the asymptote
+(largest r, near-zero interaction) is at E≈0.
+
+**2. Polar → Cartesian interpolation.** The scan grid is in polar coordinates
+(r, θ) but the GUI displays a Cartesian energy map (x, y). The conversion uses
+scipy.griddata for scattered interpolation: x = r·cos(θ), y = r·sin(θ).
+This is the natural orientation for H-bond scans: x = approach axis, y = lateral.
+
+**3. Session management.** FitReqSession wraps the C++ global singleton (which
+cannot be re-initialized — see common_caveates.md §4). It handles one-time init
+(guarded by _initialized flag), system switching (clearSamples + loadXYZ), and
+provides a clean Python API for energy evaluation. The evaluate() method writes
+typeREQs directly (bDOFtoTypes=False) for speed — this bypasses the DOF↔typeREQs
+mapping, so DOFs and typeREQs can diverge if not explicitly synced.
+
+**Caveat: imodel=5.** The session uses imodel=5 (MorseQ_SR) which includes epair
+short-range corrections via getEpairSR(). If imodel is changed to 2 (MorseQH2),
+epair SR corrections vanish from energy plots even though the C++ basis params
+are set correctly — the epairs would only contribute Coulomb (Q/r) interactions.
+
+**Caveat: grid normalization.** Both reference and model grids must be shifted
+by the SAME amount (the reference's asymptotic energy). Independent shifting
+introduces a vertical offset that corrupts the residual b = Eref - Emodel.
+"""
+# === AUTO-DOC END ===
 import os, re
 import numpy as np
 from scipy.interpolate import griddata
@@ -10,7 +45,8 @@ ev2kcal = 23.060548
 # ─── XYZ grid parsing ───
 
 def parse_headers_ra(fname):
-    """Parse comment headers to extract Etot, x0 (distance), and angle (z or y)."""
+    """Extract (Etot, x0, angle) from XYZ comment headers using regex.
+    x0 is the inter-fragment distance; angle is the scan variable (z or y)."""
     Eh, Rh, Ah = [], [], []
     reE = re.compile(r"(?:#\s*E\s*=\s*|\bEtot\s+)([+-]?(?:\d*\.\d+|\d+)(?:[Ee][+-]?\d+)?)")
     reR = re.compile(r"\bx0\s+([+-]?(?:\d*\.\d+|\d+)(?:[Ee][+-]?\d+)?)")
@@ -27,7 +63,9 @@ def parse_headers_ra(fname):
 
 
 def detect_rows_by_r(r, tol=None):
-    """Find indices where a new angular scanline starts (r resets)."""
+    """Find angular scanlines by detecting where r resets (decreases sharply).
+    Each scanline is one angular sweep at fixed angle, varying distance r.
+    The tolerance is auto-set to half the median positive r-step."""
     dr = np.diff(r)
     pos = dr[dr > 0]
     step = np.median(pos) if len(pos) > 0 else (np.median(np.abs(dr)) if len(dr) > 0 else 1.0)
@@ -38,8 +76,9 @@ def detect_rows_by_r(r, tol=None):
 
 
 def reshape_to_grid(vals, r, a, rows):
-    """Pad rows to rectangular grid. Returns V[ny,nx], A[ny], rv[nx].
-    Vectorized — no Python loops."""
+    """Pad ragged scan rows into rectangular V[ny, nx].
+    Angles from max-r index per row; distances from first full-length row.
+    NaN-padded where rows have different lengths (shared central point issue)."""
     ny, nx = len(rows), max(e - s for s, e in rows)
     V = np.full((ny, nx), np.nan)
     A = np.full((ny,), np.nan)
@@ -71,9 +110,10 @@ def reshape_to_grid(vals, r, a, rows):
 
 
 def parse_xyz_to_grid(fname):
-    """Parse XYZ scan file → (V[ny,nx], angles[ny], distances[nx], seq, Es_raw).
-    V shape is [n_angles, n_distances] — row=angle, col=distance.
-    V is shifted so asymptote ≈ 0. seq maps frame index → (irow, icol) in grid."""
+    """Full pipeline: XYZ scan file → (V[angle, distance], angles, distances, seq, Es_raw).
+    V is shifted so asymptote ≈ 0. seq maps original frame index → (row, col) in sorted grid.
+    This mapping is critical: getEs() returns energies in original frame order, so seq
+    must place them into the correct grid cell after angle-sorting."""
     Eh, Rh, Ah = parse_headers_ra(fname)
     if Eh.size == 0:
         print(f"ERROR: no energy headers found in {fname}")
@@ -111,6 +151,9 @@ def parse_xyz_to_grid(fname):
 # ─── Energy grid helpers ───
 
 def shift_grid(G):
+    """Shift grid so the far-distance asymptote (last column) is ≈ 0.
+    Uses nanmin of last column as reference — NOT last row (see common_caveates.md §6).
+    Also masks non-physical values (|E| > 1e10) as NaN before computing the reference."""
     G = G.copy()
     G[np.abs(G) > 1e10] = np.nan
     last = G[:, -1] if G.ndim == 2 and G.shape[1] > 0 else np.array([0.0])
@@ -120,8 +163,10 @@ def shift_grid(G):
 
 
 def polar_to_cartesian(G, angles_deg, distances, xlim=(0, 6), ylim=(-4, 4), dx=0.1, method='linear'):
-    """Interpolate polar grid G[angle, distance] to cartesian grid [x, y].
-    Vectorized — no Python loops. Returns G_cart[ny, nx], x_axis, y_axis."""
+    """Interpolate polar scan grid to Cartesian energy map.
+    x = r·cos(θ) = approach axis, y = r·sin(θ) = lateral direction.
+    This is the natural orientation for H-bond scans (see common_caveates.md §2).
+    Uses scipy.griddata for scattered interpolation — handles non-uniform polar grids."""
     x_axis = np.arange(xlim[0], xlim[1] + dx, dx)
     y_axis = np.arange(ylim[0], ylim[1] + dx, dx)
     Xg, Yg = np.meshgrid(x_axis, y_axis)
@@ -138,8 +183,8 @@ def polar_to_cartesian(G, angles_deg, distances, xlim=(0, 6), ylim=(-4, 4), dx=0
 
 
 def extract_min_curves(angles, distances, G):
-    """For each angle row in G[angles, distances], find (rmin, emin).
-    Vectorized using nanargmin along axis=1."""
+    """For each angle, find the distance at minimum energy — the H-bond equilibrium geometry.
+    Returns (rmin, emin) arrays of length nA. Uses nanargmin to handle NaN-padded cells."""
     nA = len(angles)
     if G.shape[0] < nA:
         nA = G.shape[0]
@@ -157,6 +202,9 @@ def extract_min_curves(angles, distances, G):
 # ─── DOF file parsing ───
 
 def parse_dof_file(fname):
+    """Parse DOF selection file: which atom type components (R,E,Q,H) are free parameters.
+    Each line: typename comp Min Max xlo xhi Klo Khi K0 xstart [invMass].
+    The regularization walls (xlo/Klo, xhi/Khi) keep parameters physical during optimization."""
     dofs = []
     with open(fname, 'r') as f:
         for line in f:
@@ -184,8 +232,9 @@ def write_dof_file(fname, dofs):
 # ─── Sub-system discovery ───
 
 def scan_data_dir(data_dir):
-    """Scan directory for XYZ files and extract donor/acceptor pairs.
-    Filenames like 'H2O-A1_H2O-D1-y.xyz' → donor=H2O-D1, acceptor=H2O-A1, direction=y"""
+    """Discover XYZ scan files from naming convention: 'Acceptor_Donor-direction.xyz'.
+    e.g. 'H2O-A1_H2O-D1-y.xyz' → donor=H2O-D1, acceptor=H2O-A1, direction=y.
+    The direction (y or z) determines which axis the angular scan varies along."""
     pairs = []
     if not os.path.isdir(data_dir): return pairs
     for fn in sorted(os.listdir(data_dir)):
@@ -222,8 +271,19 @@ def get_unique_acceptors(pairs, donor=None):
 # ─── Session class ───
 
 class FitReqSession:
-    """Wraps C++ FitREQ library calls + grid parsing.
-    fit_module: the pyBall.FitREQ module (passed in to avoid hard import at module level)."""
+    """Wraps the C++ FitREQ global singleton for Python-side use.
+
+    The C++ library uses a global state machine that cannot be re-initialized
+    (loadTypes() twice crashes — see common_caveats.md §4). This class guards
+    one-time init with a class-level _initialized flag, and handles system
+    switching by calling clearSamples() + loadXYZ() with the new file.
+
+    Key design: evaluate() writes typeREQs directly (bDOFtoTypes=False) instead
+    of going through the DOF array. This is faster for interactive GUI sweeps
+    but means the DOF array becomes stale — if the optimizer is later run, it
+    must call DOFsToTypes() first to sync. The GUI never runs the optimizer,
+    so this is safe in practice.
+    """
     _initialized = False
 
     def __init__(self, xyz_path, dof_file, fit_module=None):
@@ -238,7 +298,7 @@ class FitReqSession:
 
         if not FitReqSession._initialized:
             self.fit.setVerbosity(0, PrintDOFs=0, PrintfDOFs=0, PrintBeforReg=0, PrintAfterReg=0)
-            self.fit.setup(imodel=2, EvalJ=1, WriteJ=1, Regularize=1, Epairs=1)
+            self.fit.setup(imodel=5, EvalJ=1, WriteJ=1, Regularize=1, Epairs=1)
             self.fit.setGlobalParams(kMorse=1.7, Lepairs=0.9)
             self.fit.setFilter(EmodelCut=10.0, EmodelCutStart=5.0, ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
             self.fit.loadTypes()
@@ -279,9 +339,15 @@ class FitReqSession:
         return result
 
     def evaluate(self, type_params, kMorse, Lepairs):
-        """Evaluate energies with given type parameters.
-        type_params: dict mapping ityp -> [R, E, Q, H] array of 4 values.
-        Writes directly to typeREQs, bypasses DOF mapping."""
+        """Evaluate energies with given type parameters and return a grid Gm[angle, distance].
+
+        Writes typeREQs directly (bDOFtoTypes=False) for speed — bypasses DOF mapping.
+        The returned grid is in the same (sorted, shifted) coordinate system as Gref,
+        using seq to map flat energy array → 2D grid cells.
+
+        For epair types with linear basis, type_params[ityp] = [c0, c1, c2, c3] are
+        polynomial coefficients. For nonlinear basis, [w, _, _, H] where w=width, H=amplitude.
+        The caller must know which mode is active (epairBasisType sign convention)."""
         self.fit.setGlobalParams(kMorse=kMorse, Lepairs=Lepairs)
         tr = self.fit.typeREQs  # direct ctypes view, shape (ntype, 4)
         for ityp, vals in type_params.items():
