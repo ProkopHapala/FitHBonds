@@ -167,3 +167,53 @@ In all `_SR` functions, use `if(bEpi && !bEpj)` instead of `if(bEpi)`. Epairs in
 
 ### Rule
 **Epair–epair pairs are always skipped.** Epairs model the interaction between a lone pair and a real atom. Epair–epair interactions have no physical meaning in this model and introduce inconsistency between fitting and evaluation.
+
+---
+
+## 10. Coulomb Singularity at r=0 (Epair–Atom Overlap)
+
+### Problem
+In angular scans, specific geometric configurations can place an epair virtual site exactly on top of a real atom (`r = 0`). The Coulomb energy `E = Q_i * Q_j * COULOMB_CONST / r` then computes `1/0 = inf` or `NaN`, which propagates through the entire fitting pipeline.
+
+### Symptom
+- `ATWb` vector in normal equations contains `NaN` while `ATWA` matrix is clean
+- Linear solve returns garbage coefficients (all ~10, huge error)
+- Only specific angular slices (e.g. z-direction) are affected — others work fine
+- `Ebase` is `NaN` for specific samples (geometric overlap), not all samples
+
+### Why Zero Weights Don't Help
+In IEEE 754, `0 * NaN = NaN`. Even if a sample has weight `w = 0` (due to high energy), the accumulation `w * phi[p] * b` in `buildNormalEqs` produces `NaN` because `b = Eref - Ebase` is `NaN`. The NaN must be prevented at the source, not filtered downstream.
+
+### Solution
+Soften the distance calculation:
+```cpp
+const double r = sqrt(dij.norm2() + r_safe*r_safe);
+```
+where `r_safe` is a small constant (default 0.1 Å). At `r = 0`, the effective distance becomes `r_safe`, giving a finite (large but bounded) Coulomb energy. This is standard practice in molecular dynamics codes.
+
+### Rule
+**Always soften `1/r` singularities.** Never use bare `r = dij.norm()` followed by `1/r` — use `r = sqrt(dij.norm2() + r_safe²)`. This applies to all Coulomb sites: `evalSampleBaseAtoms`, `evalExampleDerivs_*_SR`, and any function computing `COULOMB_CONST / r`.
+
+---
+
+## 11. clearSamples() Before loadXYZ()
+
+### Problem
+`loadXYZ()` appends samples to the C++ global singleton — it does not clear existing samples. Loading a second system without clearing first accumulates samples from both systems, causing stale data to contaminate the fit.
+
+### Symptom
+- Crashes when loading a second system (e.g., z-direction after y-direction)
+- Stale samples from previous system produce unexpected NaN or wrong results
+- GUI works (it calls `clearSamples()`) but headless scripts don't
+
+### Solution
+Always call `fit.clearSamples()` before `fit.loadXYZ()`:
+```python
+def _load_system(self, xyz_path):
+    self.fit.clearSamples()          # clear old samples first
+    self.fit.loadDOFSelection(...)   # reload DOF selection
+    self.fit.loadXYZ(xyz_path, ...)  # load new system
+```
+
+### Rule
+**`clearSamples()` is mandatory before `loadXYZ()`.** This must be enforced in the shared backend (`fitreq_backend.py`), not just in the GUI. The C++ `loadXYZ()` function does not auto-clear — this is by design (allows incremental loading for advanced use cases).

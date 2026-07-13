@@ -1,0 +1,14 @@
+# typename comp   Min Max     xlo  xhi        Klo   Khi   K0       xstart    invMass
+# electron pairs charges - using E_h (type 3, Qbase=+0.50) and E (type 1, Qbase=-0.50)
+# which are the epair types actually present in the loaded samples
+#
+E_h 2     0.0    +1.0        -0.00  -0.00     0.0   0.0  0.2     0.0      1.0
+E_h 3    -0.0    10.0         1.00   0.00     0.0   0.0  0.0     0.0      5.0
+E_h 0     0.0     1.0         1.00   0.00     0.0   0.0  0.0     0.0      1.0
+#
+E 2    -1.0    -0.0        -0.00  -0.00     0.0   0.0  0.2     0.0      1.0
+E 3   -10.0    -0.0         1.00   0.00     0.0   0.0  0.0     0.0      5.0
+E 0     0.0     1.0         1.00   0.00     0.0   0.0  0.0     0.0      1.0
+#
+O_3 3     -1e-6    1e-6         -0.90  -0.50     1.0   1.0  1.0     -0.0      1.0
+H_O 3     -1e-6    1e-6         0.50   0.90     1.0   1.0  1.0      +0.0      1.0

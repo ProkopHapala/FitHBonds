@@ -18,7 +18,7 @@ Usage:
   python3 gui_fitreq_pg.py --data-dir /path/to/wb97m-split/
   python3 gui_fitreq_pg.py --show 0                 # headless (auto-close after 3s)
 """
-import sys, os, argparse
+import sys, os, argparse, tempfile
 import numpy as np
 
 os.environ['PYQTGRAPH_QT_LIB'] = 'PyQt5'
@@ -28,8 +28,8 @@ from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
                              QFormLayout, QScrollArea, QDoubleSpinBox, QSpinBox, QCheckBox,
                              QPushButton, QLabel, QComboBox, QFileDialog, QMessageBox, QShortcut,
                              QLineEdit)
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtCore import Qt, QTimer, QUrl
+from PyQt5.QtGui import QKeySequence, QDesktopServices
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 from pyBall import FitREQ as fit
@@ -38,7 +38,7 @@ from fitreq_backend import (
     parse_xyz_to_grid, shift_grid, polar_to_cartesian, extract_min_curves,
     parse_dof_file, write_dof_file,
     scan_data_dir, get_unique_donors, get_unique_acceptors,
-    FitReqSession, ev2kcal, compute_fit_weights,
+    FitReqSession, ev2kcal, compute_fit_weights, parse_relax_selection,
 )
 from basis_functions import (smoothstep_down, R4blob_pow, lorentzian,
     epair_poly_exp, epair_poly_gauss, epair_smoothstep_pow, epair_fc_lorentz, R4blob)
@@ -47,10 +47,12 @@ from linear_fit import linear_solve, rss_from_normal_eqs
 # ─── Main GUI ───
 
 class FitReqGUI(QMainWindow):
-    def __init__(self, data_dir, dof_file, session=None):
+    def __init__(self, data_dir, dof_file, relax_dof_file=None, session=None):
         super().__init__()
         self.data_dir = data_dir
         self.dof_file = dof_file
+        default_relax_dof_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dofSelection_H2O_MorseSR_relax.dat')
+        self.relax_dof_file = os.path.abspath(relax_dof_file or default_relax_dof_file)
         self.pairs = scan_data_dir(data_dir)
         self.session = session
         self.setWindowTitle("FitHBonds Interactive Fitting (pyqtgraph)")
@@ -177,6 +179,8 @@ class FitReqGUI(QMainWindow):
         self.combo_diff_view.setCurrentIndex(0)
         self.combo_diff_view.currentIndexChanged.connect(self.trigger_update)
         layout.addRow("3rd panel:", self.combo_diff_view)
+        self.lbl_weighted_error = QLabel("Σ weighted |error|: —")
+        layout.addRow(self.lbl_weighted_error)
 
         # ── Show atoms overlay
         self.chk_show_atoms = QCheckBox("Show atoms")
@@ -198,6 +202,12 @@ class FitReqGUI(QMainWindow):
 
         # ── Relaxation params (weights are shared with linear fit via kT/Clamp controls above)
         layout.addRow(QLabel("<b>Relaxation</b>"))
+        self.edit_relax_dofs = QLineEdit("E_h{R,E},E{R,E},O_3{H},H_O{H}")
+        self.edit_relax_dofs.setToolTip("Relax only these parameters. Syntax: Type{R,E,Q,H},Type{R,H}.")
+        layout.addRow("Relax DOFs:", self.edit_relax_dofs)
+        btn_edit_relax_dofs = QPushButton("Edit relaxation DOF file")
+        btn_edit_relax_dofs.clicked.connect(self.edit_relax_dof_file)
+        layout.addRow(btn_edit_relax_dofs)
         self.spin_nstep = QSpinBox(); self.spin_nstep.setRange(1, 10000); self.spin_nstep.setValue(100)
         layout.addRow("n_steps:", self.spin_nstep)
 
@@ -348,6 +358,9 @@ class FitReqGUI(QMainWindow):
             self.dof_layout.removeRow(0)
         # Create spin boxes for each present type's R,E,Q,H
         comp_names = ['R', 'E', 'Q', 'H']
+        active_components = {}
+        for dof in self.session.dof_data:
+            active_components.setdefault(dof['typename'], set()).add(comp_names[dof['comp']])
         for tinfo in self.session.get_present_types():
             ityp = tinfo['ityp']; name = tinfo['name']; reqh = tinfo['REQH']
             row = QHBoxLayout()
@@ -361,12 +374,15 @@ class FitReqGUI(QMainWindow):
                 s = QDoubleSpinBox()
                 s.setRange(-10.0, 10.0); s.setDecimals(4); s.setSingleStep(0.01)
                 s.setValue(reqh[c])
+                status = "active relaxation DOF" if comp_names[c] in active_components.get(name, set()) else "fixed during relaxation; active in energy evaluation"
+                s.setToolTip(f"{name}.{comp_names[c]}: {status}")
                 s.valueChanged.connect(self.trigger_update)
                 s.valueChanged.connect(self.update_epair_plots)
                 row.addWidget(s, 1)  # stretch=1 so spin boxes share space evenly
                 spins.append(s)
             self.type_param_spins[ityp] = spins
-            label = f"{name} (n={tinfo['count']}):"
+            active = ",".join(comp for comp in comp_names if comp in active_components.get(name, set()))
+            label = f"{name} (n={tinfo['count']}; DOF: {active or 'none'}):"
             self.dof_layout.addRow(label, row)
 
     def _create_plots(self):
@@ -536,6 +552,21 @@ class FitReqGUI(QMainWindow):
     def trigger_update(self):
         self.update_timer.start(150)  # 150ms debounce
 
+    def _weighted_error_grid(self, D_raw):
+        if self.chk_use_weights.isChecked():
+            kcal2eV = 1.0 / ev2kcal
+            kT = self.spin_w_kT.value() * kcal2eV
+            E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+            E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+        else:
+            kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7
+        E_shifted = self.session.get_shifted_energies()
+        w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+        w = w / w.max()
+        W_grid = self.session.get_weight_grid(w)
+        weighted = np.abs(D_raw) * W_grid
+        return weighted, float(np.nansum(weighted)), W_grid
+
     def do_evaluate_and_plot(self):
         if self.session is None: return
         type_params = {}
@@ -569,6 +600,8 @@ class FitReqGUI(QMainWindow):
         b_diff_sequential = False  # use magma for positive-only, seismic for signed
         if GMS_plot is not None:
             D_raw = GMS_plot - GRS_plot  # unweighted error (kcal/mol)
+            weighted_error_grid, total_w_err, W_grid_error = self._weighted_error_grid(D_raw)
+            self.lbl_weighted_error.setText(f"Σ weighted |error|: {total_w_err:.4f} {unit}")
             if diff_mode == "Difference":
                 D_plot = D_raw
                 diff_title = f"Difference ({unit})"
@@ -580,39 +613,18 @@ class FitReqGUI(QMainWindow):
                 diff_vmin = 0; diff_vmax = float(np.nanmax(np.abs(D_raw))) if np.any(np.isfinite(D_raw)) else 1.0
                 b_diff_sequential = True
             elif diff_mode == "Weights":
-                if self.chk_use_weights.isChecked():
-                    kcal2eV = 1.0 / ev2kcal
-                    kT = self.spin_w_kT.value() * kcal2eV
-                    E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
-                    E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
-                else:
-                    kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7  # effectively uniform
-                E_shifted = self.session.get_shifted_energies()
-                w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
-                w = w / w.max()  # normalize so max weight = 1.0
-                W_grid = self.session.get_weight_grid(w)
-                D_plot = W_grid
+                D_plot = W_grid_error
                 diff_title = "Weights"
                 diff_vmin = 0.0; diff_vmax = 1.0
                 b_diff_sequential = True
             elif diff_mode == "Weighted Error":
-                if self.chk_use_weights.isChecked():
-                    kcal2eV = 1.0 / ev2kcal
-                    kT = self.spin_w_kT.value() * kcal2eV
-                    E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
-                    E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
-                else:
-                    kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7
-                E_shifted = self.session.get_shifted_energies()
-                w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
-                w = w / w.max()  # normalize so max weight = 1.0
-                W_grid = self.session.get_weight_grid(w)
-                D_plot = np.abs(D_raw) * W_grid
-                total_w_err = float(np.nansum(np.abs(D_raw) * W_grid))
+                D_plot = weighted_error_grid
                 diff_title = f"|w·Error| ({unit})  Σ={total_w_err:.2f}"
                 print(f"  [plot] Weighted Error: Σ|w·error|={total_w_err:.4f} {unit}  (kT={self.spin_w_kT.value():.1f} clamp=[{self.spin_w_clamp_start.value():.1f},{self.spin_w_clamp_max.value():.1f}])")
-                diff_vmin = 0; diff_vmax = float(np.nanmax(np.abs(D_raw * W_grid))) if np.any(np.isfinite(D_raw * W_grid)) else 1.0
+                diff_vmin = 0; diff_vmax = float(np.nanmax(weighted_error_grid)) if np.any(np.isfinite(weighted_error_grid)) else 1.0
                 b_diff_sequential = True
+            if diff_mode != "Weighted Error":
+                diff_title = f"{diff_title}  Σw|error|={total_w_err:.2f}"
         # Swap colormap: magma for positive-only, seismic for signed
         _cmap_use = self.cmap_seq if b_diff_sequential else self.cmap
         self.img_diff.setColorMap(_cmap_use)
@@ -1233,54 +1245,98 @@ class FitReqGUI(QMainWindow):
                             self.type_param_spins[ityp][c].blockSignals(False)
             self.trigger_update()
 
-    def run_relax(self):
-        if self.session is None: return
-        print("Starting relaxation..."); sys.stdout.flush()
+    def edit_relax_dof_file(self):
+        path = os.path.abspath(self.relax_dof_file)
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, "Missing DOF file", f"Relaxation DOF file does not exist:\n{path}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            QMessageBox.warning(self, "Open failed", f"Could not open relaxation DOF file:\n{path}")
 
-        # 1. Sync GUI spin box values → typeREQs → DOFs
-        kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
-        fit.setGlobalParams(kMorse=kM, Lepairs=Lep)
-        self._sync_epair_basis()
-        for ityp, spins in self.type_param_spins.items():
-            vals = [s.value() for s in spins]
+    def _current_type_values(self):
+        return {ityp: np.array([spin.value() for spin in spins], dtype=float)
+                for ityp, spins in self.type_param_spins.items()}
+
+    def _apply_type_values_to_dofs(self, type_values):
+        for ityp, vals in type_values.items():
+            fit.typeREQs[ityp] = vals
             fit.setTypeToDOFs(ityp, vals)
 
-        # 2. Sync weights from GUI
-        kcal2eV = 1.0 / ev2kcal
-        if self.chk_use_weights.isChecked():
-            kT = self.spin_w_kT.value() * kcal2eV
-            E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
-            E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
-            E_shifted = self.session.get_shifted_energies()
-            weights = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
-            fit.setWeights(weights)
-            print(f"  weights: kT={kT:.4f}eV min={weights.min():.4e} max={weights.max():.4e}")
-        else:
-            nbatch = fit.nbatch
-            fit.setWeights(np.ones(nbatch))
-            print(f"  weights: uniform (n={nbatch})")
+    def _make_relax_dof_file(self):
+        valid_types = [item['name'] for item in self.session.get_present_types()]
+        selected = parse_relax_selection(self.edit_relax_dofs.text(), valid_types=valid_types)
+        template = parse_dof_file(self.relax_dof_file)
+        by_key = {(d['typename'], d['comp']): d for d in template}
+        missing = [f"{typename}.{'REQH'[comp]}" for typename, comp in selected if (typename, comp) not in by_key]
+        if missing:
+            raise ValueError(f"Relaxation DOF template is missing: {', '.join(missing)}")
+        selected_dofs = [by_key[key] for key in selected]
+        handle = tempfile.NamedTemporaryFile(mode='w', suffix='.dat', prefix='fitreq_relax_', delete=False)
+        handle.close()
+        write_dof_file(handle.name, selected_dofs)
+        return handle.name
 
-        # 3. Sync C++ model-energy filter from GUI (convert kcal/mol → eV)
-        emodel_cut = (self.spin_emodel_cut.value() if hasattr(self, 'spin_emodel_cut') else 115.0) * kcal2eV
-        emodel_cut_start = (self.spin_emodel_cut_start.value() if hasattr(self, 'spin_emodel_cut_start') else 46.0) * kcal2eV
-        fit.setFilter(EmodelCut=emodel_cut, EmodelCutStart=emodel_cut_start,
-                      ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
+    def run_relax(self):
+        if self.session is None: return
+        try:
+            relax_file = self._make_relax_dof_file()
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Invalid relaxation DOFs", str(err))
+            return
 
-        # 4. Run gradient descent optimization
-        nstep = self.spin_nstep.value()
-        ialg = 2  # Barzilai-Borwein short step
-        Fmax = 1e-6
-        dt = 0.01
-        max_step = 0.05
-        damping = 0.0
-        bClamp = True
-        print(f"  run(ialg={ialg}, nstep={nstep}, Fmax={Fmax}, dt={dt}, max_step={max_step})")
-        Err = fit.run(ialg, 0, nstep, Fmax, dt, max_step, damping, bClamp)  # iparallel=0 (no OMP)
-        print(f"  relaxation finished: Err={Err:.6e}")
+        print("Starting relaxation..."); sys.stdout.flush()
+        type_values = self._current_type_values()
+        post_values = {ityp: vals.copy() for ityp, vals in type_values.items()}
+        try:
+            fit.loadDOFSelection(relax_file)
+            self._apply_type_values_to_dofs(type_values)
 
-        # 5. Read back optimized DOF values → typeREQs → spin boxes
+            kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
+            fit.setGlobalParams(kMorse=kM, Lepairs=Lep)
+            self._sync_epair_basis()
+
+            kcal2eV = 1.0 / ev2kcal
+            if self.chk_use_weights.isChecked():
+                kT = self.spin_w_kT.value() * kcal2eV
+                E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+                E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+                E_shifted = self.session.get_shifted_energies()
+                weights = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+                fit.setWeights(weights)
+                print(f"  weights: kT={kT:.4f}eV min={weights.min():.4e} max={weights.max():.4e}")
+            else:
+                nbatch = fit.nbatch
+                fit.setWeights(np.ones(nbatch))
+                print(f"  weights: uniform (n={nbatch})")
+
+            emodel_cut = (self.spin_emodel_cut.value() if hasattr(self, 'spin_emodel_cut') else 115.0) * kcal2eV
+            emodel_cut_start = (self.spin_emodel_cut_start.value() if hasattr(self, 'spin_emodel_cut_start') else 46.0) * kcal2eV
+            fit.setFilter(EmodelCut=emodel_cut, EmodelCutStart=emodel_cut_start,
+                          ListOverRepulsive=-1, PrintOverRepulsive=-1, DiscardOverRepulsive=-1)
+
+            nstep = self.spin_nstep.value()
+            ialg = 2
+            Fmax = 1e-6
+            dt = 0.01
+            max_step = 0.05
+            damping = 0.0
+            bClamp = True
+            print(f"  relaxation DOFs: {self.edit_relax_dofs.text()}")
+            print(f"  run(ialg={ialg}, nstep={nstep}, Fmax={Fmax}, dt={dt}, max_step={max_step})")
+            Err = fit.run(ialg, 0, nstep, Fmax, dt, max_step, damping, bClamp)
+            print(f"  relaxation finished: Err={Err:.6e}")
+            for ityp in post_values:
+                post_values[ityp] = fit.getTypeFromDOFs(ityp).copy()
+        finally:
+            fit.loadDOFSelection(self.dof_file)
+            self._apply_type_values_to_dofs(post_values)
+            try:
+                os.unlink(relax_file)
+            except FileNotFoundError:
+                pass
+
         for ityp, spins in self.type_param_spins.items():
-            vals = fit.getTypeFromDOFs(ityp)
+            vals = post_values[ityp]
             for c in range(4):
                 spins[c].blockSignals(True)
                 spins[c].setValue(float(vals[c]))
@@ -1288,7 +1344,6 @@ class FitReqGUI(QMainWindow):
             name = fit.getAtomTypeName(ityp)
             print(f"  {name} (type {ityp}): R={vals[0]:.6f} E={vals[1]:.6f} Q={vals[2]:.6f} H={vals[3]:.6f}")
 
-        # 6. Update plots
         self.update_epair_plots()
         self.trigger_update()
         print("  relaxation complete.")
@@ -1297,7 +1352,8 @@ class FitReqGUI(QMainWindow):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Interactive H-bond fitting with pyqtgraph')
     parser.add_argument('--data-dir', type=str, default='/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/', help='Directory with XYZ scan files')
-    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_MorseSR_EhE.dat', help='DOF selection file')
+    parser.add_argument('--dof-file', type=str, default='dofSelection_H2O_MorseSR_linear.dat', help='Linear-fit DOF selection file')
+    parser.add_argument('--relax-dof-file', type=str, default=None, help='Relaxation DOF template file')
     parser.add_argument('--xyz', type=str, default=None, help='Direct XYZ path (skip sub-system selection)')
     parser.add_argument('--show', type=int, default=1, help='1=show window (default), 0=headless auto-close after 3s')
     args = parser.parse_args()
@@ -1309,7 +1365,7 @@ if __name__ == "__main__":
     if args.xyz:
         session = FitReqSession(args.xyz, args.dof_file)
 
-    gui = FitReqGUI(args.data_dir, args.dof_file, session=session)
+    gui = FitReqGUI(args.data_dir, args.dof_file, relax_dof_file=args.relax_dof_file, session=session)
     gui.show()
 
     if args.show == 0:

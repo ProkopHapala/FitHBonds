@@ -1018,7 +1018,7 @@ inline void typeFromDOFs(int ityp){
     //printf( "DOFsToType(%i) %g %g %g %g \n", ityp,   tt.x,tt.y,tt.z,tt.w,  REQ.x,REQ.y,REQ.z,REQ.w ); // Debug
 }
 void typesFromDOFs(){ for(int i=0; i<ntype; i++ ){ typeFromDOFs(i); } }
-void getTypeFromDOFs(int i, Quat4d& REQ ){ typeREQs[i]=REQ; typeFromDOFs(i); }
+void getTypeFromDOFs(int i, Quat4d& REQ ){ typeFromDOFs(i); REQ=typeREQs[i]; }
 
 /**
  * @brief writes non-colvalent interaction parameter REQH(Rvdw,Evdw,Q,Hb) of given atom-type from aproprieate degrees of freedom (DOF) according to index stored in typToREQ[ityp]. If index of DOF is negative, the parameter is not writen.  
@@ -2978,7 +2978,7 @@ double move_GD_BB_short( int step, double dt, double max_step ){
         DOFs_old[i] = DOFs[i];
         fDOFs_old[i] = fDOFs[i];
         double f = fDOFs[i];
-        DOFs[i] -= f*dt;
+        DOFs[i] += f*dt;
         F2 += f*f;
     }
     // stop the algorithm if the step is too small
@@ -3009,7 +3009,7 @@ double move_GD_BB_long( int step, double dt, double max_step ){
         DOFs_old[i] = DOFs[i];
         fDOFs_old[i] = fDOFs[i];
         double f = fDOFs[i];
-        DOFs[i] -= f*dt;
+        DOFs[i] += f*dt;
         F2 += f*f;
     }
     // stop the algorithm if the step is too small

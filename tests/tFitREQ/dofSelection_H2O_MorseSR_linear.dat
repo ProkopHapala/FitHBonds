@@ -1,0 +1,12 @@
+# typename comp   Min Max     xlo  xhi        Klo   Khi   K0       xstart    invMass
+# Linear epair basis: components R and E are the two fitted polynomial coefficients.
+# Q is kept fixed because Coulomb derivatives are singular at coincident scan geometries.
+#
+E_h 0     -10.0    10.0        -1.00   1.00     0.0   0.0  0.01     0.0      1.0
+E_h 1     -10.0    10.0        -1.00   1.00     0.0   0.0  0.01     0.0      1.0
+#
+E 0       -10.0    10.0        -1.00   1.00     0.0   0.0  0.01     0.0      1.0
+E 1       -10.0    10.0        -1.00   1.00     0.0   0.0  0.01     0.0      1.0
+#
+O_3 3     -1e-6    1e-6         -0.90  -0.50     1.0   1.0  1.0     -0.0      1.0
+H_O 3     -1e-6    1e-6          0.50   0.90     1.0   1.0  1.0      0.0      1.0

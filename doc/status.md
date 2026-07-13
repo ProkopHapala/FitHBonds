@@ -48,6 +48,16 @@ FitHBonds is a C++ library with Python bindings for fitting hydrogen bond intera
 
 Key design: RESP charges and Morse parameters are fixed; only epair short-range correction coefficients are fitted linearly. The fit solves for per-type coefficients that directly map to the model's `typeREQs[epairType].array[0..npow-1]`.
 
+### Relaxation (Iterative Gradient Descent) — Parity with Linear Fit
+
+- **Shared weighting**: Both linear fit and relaxation use the same `compute_fit_weights()` (Boltzmann × soft-clamp) with the same GUI controls (kT, clamp start, clamp max)
+- **Shared filter**: Both paths set the same `EmodelCut`/`EmodelCutStart` via `fit.setFilter()`
+- **Weight normalization**: Relaxation normalizes by `invWsum` (gradient descent stability); linear fit uses raw weights (scale-invariant normal equations). Both are correct.
+- **DOF subset selection**: Relaxation uses a separate template file (`dofSelection_H2O_MorseSR_relax.dat`) filtered by a text selector (e.g., `O_3{R,H},H_O{E,H}`), keeping the linear-fit DOF mapping untouched
+- **State isolation**: `run_relax()` saves current parameters, loads a temporary filtered DOF file, runs relaxation, then restores the linear-fit DOF file in a `finally` block
+- **Persistent weighted-error display**: `Σ weighted |error|` label always visible in controls panel; `Σw|error|` in every third-panel title mode
+- **C++ getter fix**: `getTypeFromDOFs()` correctly syncs DOF array → `typeREQs` → output buffer, preventing parameter zeroing after relaxation
+
 ### Test Scripts
 
 | Script | Status | Notes |

@@ -198,3 +198,73 @@ Violating any of these three conditions causes the fit to optimize a different o
 | **`max\|diff\|` > 1e-10 in consistency check** | **Structural inconsistency between fit and model — fix before tuning weights** |
 | **R² high but model error increases** | **Fit is correct for its own objective, but objective doesn't match model** |
 | **npar in fit > N free params in model** | **Per-pair columns instead of per-type; averaging is lossy** |
+
+---
+
+## 8. NaN from Coulomb Singularity (The "Z-Direction Nonsense" Bug)
+
+### The Trap
+Angular scans of molecular systems can produce geometric configurations where a virtual site (epair) lands exactly on a real atom — `r = 0`. The Coulomb energy `COULOMB_CONST / r` then produces `inf` or `NaN`, which propagates through the entire fitting pipeline silently.
+
+### Why It's Hard to Detect
+1. **Direction-dependent:** Only specific angular slices (e.g. z but not y) trigger the overlap. The fit works for most directions, making it seem like a "z-direction bug" rather than a physics singularity.
+2. **Asymmetric NaN in normal equations:** `ATWA` (left-hand side) is clean because basis vectors `phi` don't involve `1/r`. Only `ATWb` (right-hand side) is NaN because it depends on `Ebase` via the residual `b = Eref - Ebase`. This asymmetry is a key diagnostic signal.
+3. **Zero weights don't help:** In IEEE 754, `0 * NaN = NaN`. Samples with `w = 0` still contaminate the accumulation because `w * phi * NaN = NaN`. The NaN must be prevented at the source.
+4. **GUI vs headless discrepancy:** The GUI calls `clearSamples()` before loading a new system; headless scripts may not. Stale samples from a previous direction can mask or expose the issue depending on load order.
+
+### Diagnostic Strategy
+1. **Check `Ebase` for all samples:** `Ebase_all = [fit.evalSampleBaseAtoms(i) for i in range(nbatch)]` — find which samples produce NaN.
+2. **Check geometric overlaps:** For NaN samples, retrieve atom positions via `getSampleLayout()` and compute epair positions as `pos[host] + dir * Lepairs`. Check if any epair position coincides with a real atom position.
+3. **Check `ATWb` vs `ATWA` separately:** If only `ATWb` has NaN, the problem is in the baseline energy (`Ebase`), not in the basis functions.
+4. **Run one direction in isolation:** Load only the problematic direction to rule out cross-direction contamination from stale samples.
+
+### Fix: Distance Softening
+```cpp
+// Before (produces NaN at r=0):
+const double r = dij.norm();
+const double ir = 1/r;
+
+// After (finite at r=0):
+const double r = sqrt(dij.norm2() + r_safe*r_safe);
+const double ir = 1/r;
+```
+`r_safe` (default 0.1 Å) regularizes the singularity. At `r = 0`, the effective distance is `r_safe`, giving a large but finite Coulomb energy. This is standard practice in MD codes (Ewald, PLUMED, etc.).
+
+### Generalization: IEEE 754 NaN Propagation
+In any weighted accumulation `Σ w_i * f(x_i)`, if any `f(x_i)` is `NaN`, the sum is `NaN` regardless of the weights — even if `w_i = 0` for that term. This means:
+- Filtering by weight **after** the NaN is produced is useless.
+- The NaN must be prevented **before** it enters the accumulation.
+- This applies to any physical model with singularities (`1/r`, `1/r²`, `log(r)`, etc.) — soften at the source.
+
+### Fix: clearSamples() in Backend
+The C++ singleton accumulates samples via `loadXYZ()`. Any code that loads a new system must call `clearSamples()` first. This must be enforced in the shared backend, not just in the GUI:
+
+```python
+def _load_system(self, xyz_path):
+    self.fit.clearSamples()          # mandatory before loadXYZ
+    self.fit.loadDOFSelection(...)
+    self.fit.loadXYZ(xyz_path, ...)
+```
+
+---
+
+## 9. Red Flags (Final)
+
+| Symptom | Likely Cause |
+|---------|-------------|
+| Non-deterministic results, same input | Uninitialized memory (malloc/realloc/VLA) |
+| Values like 1e+260 | Uninitialized doubles read as large numbers |
+| Bug ~30-50% of runs | Uninitialized memory + allocator variance |
+| Parameter change has no effect | Wrong imodel, zeroed-out downstream, ctypes mismatch |
+| One plot "crap", another "fine" | Independent shift/color scale, not data corruption |
+| Works standalone, fails in GUI | Memory layout difference, timing, global state |
+| Works after restart, not on first load | Global singleton can't be re-initialized; or first-run memory differs |
+| Fit makes weighted error worse | Fitting objective ≠ model evaluation (dual basis, extra pairs, or per-pair vs per-type mismatch) |
+| `max|diff|` > 1e-10 in consistency check | Structural inconsistency between fit and model — fix before tuning weights |
+| R² high but model error increases | Fit is correct for its own objective, but objective doesn't match model |
+| npar in fit > N free params in model | Per-pair columns instead of per-type; averaging is lossy |
+| **ATWb has NaN but ATWA is clean** | **Coulomb `1/r` singularity at r=0 in Ebase — epair overlaps atom geometrically** |
+| **Fit works for y-direction but not z** | **Geometric coincidence in z-scan places epair at atom position — soften `1/r`** |
+| **Ebase is NaN for specific samples only** | **Geometric overlap (r=0) in those samples — use `r = sqrt(r² + r_safe²)`** |
+| **0 * NaN = NaN in weighted sum** | **IEEE 754: zero weight does NOT prevent NaN propagation — fix at source** |
+| **GUI works but headless crashes on 2nd system** | **Missing `clearSamples()` before `loadXYZ()` in headless backend** |

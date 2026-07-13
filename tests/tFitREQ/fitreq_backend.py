@@ -258,6 +258,48 @@ def write_dof_file(fname, dofs):
             f.write(f"{d['typename']} {d['comp']} {d['Min']} {d['Max']} {d['xlo']} {d['xhi']} {d['Klo']} {d['Khi']} {d['K0']} {d['xstart']} {d['invMass']}\n")
 
 
+def parse_relax_selection(text, valid_types=None):
+    """Parse relaxation DOF selector text. Permissive about whitespace and trailing commas;
+    strict about type names, component letters, and duplicates.
+
+    Syntax: TypeName{R,E,Q,H},TypeName{R,H}  — commas between groups optional at start/end.
+    Returns list of (typename, comp_index) pairs where comp_index maps R→0, E→1, Q→2, H→3.
+    """
+    if not text or not text.strip():
+        raise ValueError("Relaxation selection is empty. Use e.g. O_3{R,H},H_O{E,H}.")
+    valid_types = set(valid_types or [])
+    result = []
+    seen = set()
+    matches = list(re.finditer(r"([^,{}]+)\{([^{}]+)\}", text))
+    if not matches:
+        raise ValueError("Relaxation selection is empty. Use e.g. O_3{R,H},H_O{E,H}.")
+    end = 0
+    for match in matches:
+        selector = match.group(0).strip()
+        separator = text[end:match.start()].strip()
+        if separator.strip(', \t\n'):
+            raise ValueError(f"Invalid relaxation selector near '{separator}'. Expected Type{{R,E,Q,H}}.")
+        typename = match.group(1).strip()
+        if not typename:
+            raise ValueError(f"Invalid relaxation selector '{selector}': missing type name.")
+        if valid_types and typename not in valid_types:
+            raise ValueError(f"Type '{typename}' is not present in the loaded samples.")
+        components = [component.strip().upper() for component in match.group(2).split(',')]
+        if not components or any(component not in "REQH" for component in components):
+            raise ValueError(f"Invalid components in '{selector}'. Use only R, E, Q, H.")
+        for component in components:
+            key = (typename, "REQH".index(component))
+            if key in seen:
+                raise ValueError(f"Duplicate relaxation parameter {typename}.{component}.")
+            seen.add(key)
+            result.append(key)
+        end = match.end()
+    trailing = text[end:].strip().strip(', \t\n')
+    if trailing:
+        raise ValueError(f"Invalid relaxation selector near '{trailing}'. Expected Type{{R,E,Q,H}}.")
+    return result
+
+
 # ─── Sub-system discovery ───
 
 def scan_data_dir(data_dir):
