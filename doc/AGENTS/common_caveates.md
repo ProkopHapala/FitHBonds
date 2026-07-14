@@ -4,6 +4,43 @@ Recurring mistakes and their correct solutions. Read this BEFORE making changes.
 
 ---
 
+## 0. pyqtgraph General Peculiarities (READ FIRST)
+
+pyqtgraph is a fast plotting library but has several non-obvious behaviors that repeatedly cause bugs. These are the key things to always keep in mind:
+
+### setRect maps pixel coordinates to plot coordinates — independently per axis
+`img.setRect(x, y, w, h)` maps the image's pixel grid `[0, W] × [0, H]` to plot coordinates `[x, x+w] × [y, y+h]`. Each axis can use **different units** — they are independent. This is critical for polar plots where x=pixels and y=degrees.
+
+### axisOrder determines which array axis goes where
+- `axisOrder='col-major'` (DEFAULT): first array axis → x (columns), second → y (rows). This is **transposed** from standard NumPy `G[row, col]`.
+- `axisOrder='row-major'`: first array axis → y (rows), second → x (columns). This matches standard NumPy.
+- **Always use `'row-major'`** for `G[y, x]` arrays. Never try to fix transposition with `.T`, `flipud`, or label swapping.
+
+### Auto-range fits ALL items, not just the image
+When you add `InfiniteLine`, `PlotCurveItem`, `ScatterPlotItem`, or any other plot item, pyqtgraph's auto-range includes them in the view bounds. If a scan line extends beyond the image, the view zooms out to show it, making the image tiny.
+- **Fix**: Call `p.disableAutoRange()` before adding items, then explicitly `p.setXRange()` / `p.setYRange()` to the image bounds afterward.
+
+### setAspectLocked ties x and y scaling together
+`setAspectLocked(True)` forces equal data-to-pixel ratio on both axes. This is correct only when both axes use the **same units** (e.g. cartesian: Å vs Å). For polar plots (degrees vs pixels, or degrees vs Å), this squeezes the image.
+- **Cartesian**: `setAspectLocked(True, ratio=1.0)`
+- **Polar**: `setAspectLocked(False)` — always.
+
+### ViewRange vs setRect
+`setRect` changes the coordinate mapping of the image, but does NOT change the plot's view range. The view range is controlled separately by `setXRange`/`setYRange` or auto-range. If the image looks wrong after `setRect`, check whether auto-range or a previous `setXRange` is overriding the view.
+
+### Labels must match the actual coordinate mapping
+If `axisOrder='row-major'` maps axis 0 (angle) → y and axis 1 (distance) → x, then `setLabel('bottom', ...)` must describe the x-axis (distance) and `setLabel('left', ...)` must describe the y-axis (angle). Getting this backwards is one of the most common mistakes.
+
+### Key takeaway
+pyqtgraph separates three concerns that are easily confused:
+1. **Array → image mapping** (controlled by `axisOrder`)
+2. **Image pixel → plot coordinate mapping** (controlled by `setRect`)
+3. **Plot coordinate → screen viewport** (controlled by `setXRange`/`setYRange`/auto-range)
+
+Each must be set correctly and consistently. A bug in any one produces transposed, squeezed, or mislabeled plots.
+
+---
+
 ## 1. pyqtgraph Image Axis Order (THE BIGGEST TIME SINK)
 
 ### Problem
@@ -217,3 +254,66 @@ def _load_system(self, xyz_path):
 
 ### Rule
 **`clearSamples()` is mandatory before `loadXYZ()`.** This must be enforced in the shared backend (`fitreq_backend.py`), not just in the GUI. The C++ `loadXYZ()` function does not auto-clear — this is by design (allows incremental loading for advanced use cases).
+
+---
+
+## 12. Polar Plot Mixed-Unit Axes & Viewport Fitting
+
+### Problem
+Polar energy grids `G[angle, distance]` have axes in **different units** (degrees vs Å or pixels). This causes two recurring mistakes:
+
+1. **Squeezed image**: Using `setRect` with actual distance values (1.5–20 Å) on x and angle values (0–180°) on y makes the image extremely squeezed because pyqtgraph tries to fit both ranges into the viewport, and the distance range is tiny compared to the angle range.
+
+2. **Auto-range overriding viewport**: After adding scan line items (InfiniteLine, PlotCurveItem, ScatterPlotItem) to the plot, pyqtgraph auto-ranges to fit **all items**, not just the image. This zooms out to include scan lines that extend beyond the image, making the image tiny.
+
+### Solution
+- **Use `setRect` with mixed units**: x in pixel indices `[0, n_dist]`, y in degrees `[ang[0], ang[-1]]`:
+  ```python
+  img.setRect(0, ang[0], n_dist, ang[-1] - ang[0])
+  ```
+- **No equal aspect** in polar (`setAspectLocked(False)`) — degrees and pixels are not commensurate. Only cartesian plots use `setAspectLocked(True, ratio=1.0)` since both axes are in Å.
+- **Disable auto-range and force viewport** after adding all overlay items:
+  ```python
+  p.disableAutoRange()
+  # ... add scan lines ...
+  p.setXRange(0, n_dist, padding=0)
+  p.setYRange(ang_lo, ang_hi, padding=0)
+  ```
+
+### Rule
+**Polar plots use mixed units (pixels for distance, degrees for angle). Never use `setAspectLocked(True)` for polar. Always `disableAutoRange()` before adding overlay items, then explicitly `setXRange`/`setYRange` to image bounds afterward.**
+
+---
+
+## 13. Stacked 1D Plots: Common rmin from Reference
+
+### Problem
+When showing energy decomposition (`E_base + E_corr = E_model`) as a function of angle, calling `extract_min_curves` independently for each grid (`Gbase`, `Gcorr`, `GMS`) finds the minimum energy at **different distance columns** per angle. Since `Gcorr = Gm - Gbase` only holds element-wise at the same grid cell, sampling at different columns breaks the identity:
+
+```
+eBase[ia] = min_r Gbase[ia, r]  → at r_base(ia)
+eCorr[ia] = min_r Gcorr[ia, r]  → at r_corr(ia)  ≠ r_base(ia)
+eModel[ia] = min_r GMS[ia, r]   → at r_model(ia)  ≠ r_base(ia)
+
+eBase[ia] + eCorr[ia] ≠ eModel[ia]  ← broken!
+```
+
+### Symptom
+- Radial plot (fixed angle, all distances) looks correct: `d_base + d_corr = d_model` holds element-wise.
+- Angular plot (at rmin) shows `E_base + E_corr` below `E_model`, even though `E_model` matches `E_ref` at the minimum.
+
+### Solution
+Find the rmin column index **once** from the reference grid, then sample all components at that same column:
+
+```python
+# Find column index of min energy per angle from reference
+ir_min = np.nanargmin(np.where(np.isfinite(GRS), GRS, np.inf), axis=1)
+# Sample all grids at the same column
+eBase[ia] = Gbase[ia, ir_min[ia]]
+eCorr[ia] = Gcorr[ia, ir_min[ia]]
+eModel[ia] = GMS[ia, ir_min[ia]]
+# Now eBase + eCorr = eModel by construction
+```
+
+### Rule
+**Always use the same distance column (from reference rmin) for all components in angular profiles.** Never call `extract_min_curves` independently per grid — it finds different minima and breaks the decomposition identity.

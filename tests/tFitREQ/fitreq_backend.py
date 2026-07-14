@@ -471,3 +471,27 @@ class FitReqSession:
     def get_atom_type_names(self):
         """Return list of atom type names for all ntype types."""
         return [self.fit.getAtomTypeName(i) for i in range(self.fit.ntype)]
+
+    def evaluate_base_and_correction(self, type_params, kMorse, Lepairs):
+        """Evaluate per-sample E_base (isotropic Morse+Coulomb) and E_model.
+        Returns (Gm, Gbase, Gcorr) grids [angle, distance], all shifted by ref_shift.
+        Gm = full model, Gbase = atom-only baseline, Gcorr = Gm - Gbase (epair correction)."""
+        self.fit.setGlobalParams(kMorse=kMorse, Lepairs=Lepairs)
+        tr = self.fit.typeREQs
+        for ityp, vals in type_params.items():
+            tr[ityp] = vals
+        nbatch = self.fit.nbatch
+        Es = np.zeros(nbatch); Ebase = np.zeros(nbatch)
+        for isamp in range(nbatch):
+            Ebase[isamp] = self.fit.evalSampleBaseAtoms(isamp)
+        _, Es_all, _ = self.fit.getEs(bOmp=False, bDOFtoTypes=False, bEs=True, bFs=False)
+        Es = np.array(Es_all[:nbatch])
+        _, ref_shift = shift_grid(self.Gref)
+        Gm = np.full_like(self.Gref, np.nan)
+        Gbase = np.full_like(self.Gref, np.nan)
+        nmap = min(len(Es), len(self.seq))
+        seq = self.seq[:nmap]
+        Gm[seq[:, 0], seq[:, 1]] = Es[:nmap] - ref_shift
+        Gbase[seq[:, 0], seq[:, 1]] = Ebase[:nmap] - ref_shift
+        Gcorr = Gm - Gbase
+        return Gm, Gbase, Gcorr

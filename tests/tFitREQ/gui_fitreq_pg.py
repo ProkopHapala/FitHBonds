@@ -27,7 +27,7 @@ import pyqtgraph as pg
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QFormLayout, QScrollArea, QDoubleSpinBox, QSpinBox, QCheckBox,
                              QPushButton, QLabel, QComboBox, QFileDialog, QMessageBox, QShortcut,
-                             QLineEdit)
+                             QLineEdit, QTabWidget)
 from PyQt5.QtCore import Qt, QTimer, QUrl
 from PyQt5.QtGui import QKeySequence, QDesktopServices
 
@@ -250,7 +250,7 @@ class FitReqGUI(QMainWindow):
         layout.addRow("n_pow:", self.spin_epair_npow)
 
         self.chk_epair_pow_doubling = QCheckBox("Doubling powers (2,4,8,16...)")
-        self.chk_epair_pow_doubling.setChecked(False)
+        self.chk_epair_pow_doubling.setChecked(True)
         layout.addRow(self.chk_epair_pow_doubling)
 
         self.spin_epair_prior = QDoubleSpinBox(); self.spin_epair_prior.setRange(0, 100); self.spin_epair_prior.setSingleStep(0.001); self.spin_epair_prior.setDecimals(4); self.spin_epair_prior.setValue(0.01)
@@ -388,10 +388,16 @@ class FitReqGUI(QMainWindow):
     def _create_plots(self):
         container = QWidget()
         layout = QVBoxLayout(container)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
 
-        # Top row: 3 imshow panels side-by-side (Ref, Model, Diff) with colorbars
+        # ── Tab 1: Energy Surfaces (2D imshow + simple 1D min-line plots)
+        tab1 = QWidget()
+        tab1_layout = QVBoxLayout(tab1)
+
+        # Top: 3 imshow panels side-by-side (Ref, Model, Diff) with colorbars
         self.gfx = pg.GraphicsLayoutWidget()
-        layout.addWidget(self.gfx, stretch=3)
+        tab1_layout.addWidget(self.gfx, stretch=3)
 
         self.img_ref = None; self.img_model = None; self.img_diff = None
         self.plot_ref = None; self.plot_model = None; self.plot_diff = None
@@ -437,8 +443,12 @@ class FitReqGUI(QMainWindow):
             plot.addItem(sc)
             self.atom_scatters[key] = sc
             self.atom_labels[key] = []
+        # Scan line indicators (dotted lines for r(Emin), ang(Emin), global min marker)
+        self.scan_lines = {}  # key -> list of items
+        for key in ('ref', 'model', 'diff'):
+            self.scan_lines[key] = []
 
-        # Bottom row: 2 line plots (r_min vs angle, E_min vs angle)
+        # Bottom: 2 line plots (r_min vs angle, E_min vs angle)
         line_row = QHBoxLayout()
         self.plot_rmin = pg.PlotWidget(title="r_min(angle)")
         self.plot_rmin.setLabel('bottom', 'Angle [deg]'); self.plot_rmin.setLabel('left', 'Distance [Å]')
@@ -454,7 +464,31 @@ class FitReqGUI(QMainWindow):
 
         line_container = QWidget()
         line_container.setLayout(line_row)
-        layout.addWidget(line_container, stretch=1)
+        tab1_layout.addWidget(line_container, stretch=1)
+
+        self.tabs.addTab(tab1, "Energy Surfaces")
+
+        # ── Tab 2: Profiles & Basis (stacked 1D + epair basis plots)
+        tab2 = QWidget()
+        tab2_layout = QVBoxLayout(tab2)
+
+        # Stacked 1D profiles (full width each)
+        stacked_row = QHBoxLayout()
+        self.plot_rmin_stacked = pg.PlotWidget(title="E(angle) at rmin — stacked")
+        self.plot_rmin_stacked.setLabel('bottom', 'Angle [deg]'); self.plot_rmin_stacked.setLabel('left', 'E (stacked)')
+        self.plot_rmin_stacked.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_rmin_stacked.addLegend(offset=(-10, 10))
+        stacked_row.addWidget(self.plot_rmin_stacked)
+
+        self.plot_emin_stacked = pg.PlotWidget(title="E(distance) at Emin angle — stacked")
+        self.plot_emin_stacked.setLabel('bottom', 'Distance [Å]'); self.plot_emin_stacked.setLabel('left', 'E (stacked)')
+        self.plot_emin_stacked.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_emin_stacked.addLegend(offset=(-10, 10))
+        stacked_row.addWidget(self.plot_emin_stacked)
+
+        stacked_container = QWidget()
+        stacked_container.setLayout(stacked_row)
+        tab2_layout.addWidget(stacked_container, stretch=2)
 
         # Epair basis + linear combination plots
         epair_row = QHBoxLayout()
@@ -472,12 +506,16 @@ class FitReqGUI(QMainWindow):
 
         epair_container = QWidget()
         epair_container.setLayout(epair_row)
-        layout.addWidget(epair_container, stretch=1)
+        tab2_layout.addWidget(epair_container, stretch=1)
+
+        self.tabs.addTab(tab2, "Profiles & Basis")
 
         return container
 
     def _set_plot_labels_polar(self, plot):
-        plot.setLabel('bottom', 'Angle [deg]'); plot.setLabel('left', 'Distance [Å]')
+        # G[angle, distance] with axisOrder='row-major': axis 0 (angle) → y, axis 1 (distance) → x
+        # x = distance pixel index [0,nr], y = angle in degrees — not commensurate, no equal aspect
+        plot.setLabel('bottom', 'Distance [pix]'); plot.setLabel('left', 'Angle [deg]')
 
     def _set_plot_labels_cart(self, plot, direction='y'):
         plot.setLabel('bottom', 'x [Å]'); plot.setLabel('left', f'{direction} [Å]')
@@ -548,6 +586,62 @@ class FitReqGUI(QMainWindow):
                 print(f"_update_atom_overlay: {e}")
                 sc.setData([], [])
                 continue
+
+    def _update_scan_lines(self, bCart, GRS_shifted, x_ax=None, y_ax=None):
+        """Draw scan indicators on 2D plots.
+        Polar: x=angle, y=distance. Horizontal line = r(Emin(ang)), vertical line = ang(Emin), × = global min.
+        Cartesian: radial line at ang(Emin), parametric curve r(Emin(ang)), × = global min."""
+        angles = self.session.angles; distances = self.session.distances
+        rR, eR = extract_min_curves(angles, distances, GRS_shifted)
+        if not np.any(np.isfinite(eR)): return
+        iang_emin = int(np.nanargmin(eR))
+        ang_emin = angles[iang_emin]
+        # Global min in the full 2D grid
+        G_finite = np.where(np.isfinite(GRS_shifted), GRS_shifted, np.inf)
+        ia_global, ir_global = np.unravel_index(np.argmin(G_finite), G_finite.shape)
+        ang_global = angles[ia_global]; r_global = distances[ir_global]
+
+        for key in ('ref', 'model', 'diff'):
+            plot = {'ref': self.plot_ref, 'model': self.plot_model, 'diff': self.plot_diff}[key]
+            for item in self.scan_lines[key]:
+                plot.removeItem(item)
+            self.scan_lines[key] = []
+
+            if bCart and x_ax is not None and y_ax is not None:
+                # Cartesian: ang_emin is a radial line from origin
+                ang_rad = np.deg2rad(ang_emin)
+                r_max = distances[np.isfinite(distances)].max()
+                x_end = r_max * np.cos(ang_rad); y_end = r_max * np.sin(ang_rad)
+                radial = pg.PlotCurveItem(x=[0, x_end], y=[0, y_end], pen=pg.mkPen('w', width=1, style=Qt.DotLine))
+                plot.addItem(radial); self.scan_lines[key].append(radial)
+                # r(Emin(ang)) is a parametric curve: for each angle, (rR[i]*cos(a), rR[i]*sin(a))
+                a_rad = np.deg2rad(angles)
+                xs = rR * np.cos(a_rad); ys = rR * np.sin(a_rad)
+                valid = np.isfinite(rR)
+                curve = pg.PlotCurveItem(x=xs[valid], y=ys[valid], pen=pg.mkPen('w', width=1, style=Qt.DotLine))
+                plot.addItem(curve); self.scan_lines[key].append(curve)
+                # Global min marker
+                ag_rad = np.deg2rad(ang_global)
+                sc = pg.ScatterPlotItem(size=12, pen=pg.mkPen('w', width=2), brush=pg.mkBrush(None), symbol='x')
+                sc.setData(x=[r_global * np.cos(ag_rad)], y=[r_global * np.sin(ag_rad)])
+                plot.addItem(sc); self.scan_lines[key].append(sc)
+            else:
+                # Polar: x=distance pixel idx, y=angle in degrees
+                # ang(Emin) = horizontal line at y=ang_emin
+                hl = pg.InfiniteLine(pos=ang_emin, angle=0, pen=pg.mkPen('w', width=1, style=Qt.DotLine))
+                plot.addItem(hl); self.scan_lines[key].append(hl)
+                # r(Emin(ang)) = curve: x=column index of min energy, y=angle
+                has_finite = np.any(np.isfinite(GRS_shifted), axis=1)
+                ir_min = np.full(GRS_shifted.shape[0], -1, dtype=int)
+                ir_min[has_finite] = np.nanargmin(np.where(np.isfinite(GRS_shifted), GRS_shifted, np.inf), axis=1)[has_finite]
+                valid = ir_min >= 0
+                curve = pg.PlotCurveItem(x=ir_min[valid].astype(float), y=angles[valid],
+                    pen=pg.mkPen('w', width=1, style=Qt.DotLine))
+                plot.addItem(curve); self.scan_lines[key].append(curve)
+                # Global min marker
+                sc = pg.ScatterPlotItem(size=12, pen=pg.mkPen('w', width=2), brush=pg.mkBrush(None), symbol='x')
+                sc.setData(x=[ir_global], y=[ang_global])
+                plot.addItem(sc); self.scan_lines[key].append(sc)
 
     def trigger_update(self):
         self.update_timer.start(150)  # 150ms debounce
@@ -654,28 +748,39 @@ class FitReqGUI(QMainWindow):
                 img.setRect(x_ax[0], y_ax[0], x_ax[-1] - x_ax[0], y_ax[-1] - y_ax[0])
                 p.setAspectLocked(True, ratio=1.0)
             self._update_atom_overlay(bCart=self.chk_show_atoms.isChecked())
+            self._update_scan_lines(bCart=True, GRS_shifted=GRS_shifted, x_ax=x_ax, y_ax=y_ax)
+            # Reset view to fit image rect (scan lines may extend beyond)
+            for p in [self.plot_ref, self.plot_model, self.plot_diff]:
+                p.setXRange(x_ax[0], x_ax[-1])
+                p.setYRange(y_ax[0], y_ax[-1])
         else:
-            # Polar grid: V[angle, distance] passed directly to setImage()
-            self.img_ref.setImage(GRS_plot, levels=[vmin, vmax])
+            # Polar grid: G[angle, distance] — row-major: axis 0 (angle) → y, axis 1 (distance) → x
+            ang_all = self.session.angles; dist_all = self.session.distances
+            self.img_ref.setImage(GRS_plot, levels=[vmin, vmax], axisOrder='row-major')
             self.cbar_ref.setLevels(values=(vmin, vmax))
             self.plot_ref.setTitle(f"Reference ({unit})")
             if GMS_plot is not None:
-                self.img_model.setImage(GMS_plot, levels=[vmin, vmax])
+                self.img_model.setImage(GMS_plot, levels=[vmin, vmax], axisOrder='row-major')
                 self.cbar_model.setLevels(values=(vmin, vmax))
                 self.plot_model.setTitle(f"Model ({unit})")
                 if D_plot is not None:
-                    self.img_diff.setImage(D_plot, levels=[diff_vmin, diff_vmax])
+                    self.img_diff.setImage(D_plot, levels=[diff_vmin, diff_vmax], axisOrder='row-major')
                     self.cbar_diff.setLevels(values=(diff_vmin, diff_vmax))
                     self.plot_diff.setTitle(diff_title)
-            dist_finite = self.session.distances[np.isfinite(self.session.distances)]
-            ang_finite = self.session.angles[np.isfinite(self.session.angles)]
+            n_dist = GRS_plot.shape[1]
+            ang_lo = ang_all[0]; ang_hi = ang_all[-1]
             for p, img in [(self.plot_ref, self.img_ref), (self.plot_model, self.img_model), (self.plot_diff, self.img_diff)]:
                 self._set_plot_labels_polar(p)
-                img.setRect(0, 0, img.width(), img.height())
+                # setRect(x, y, w, h): x=[0,nr] pixels, y=[ang[0],ang[-1]] degrees — not commensurate
+                img.setRect(0, ang_lo, n_dist, ang_hi - ang_lo)
                 p.setAspectLocked(False)
-                p.getAxis('bottom').setRange(ang_finite[0], ang_finite[-1])
-                p.getAxis('left').setRange(dist_finite[0], dist_finite[-1])
+                p.disableAutoRange()
             self._update_atom_overlay(bCart=False)
+            self._update_scan_lines(bCart=False, GRS_shifted=GRS_shifted)
+            # Force view to image bounds after scan lines added
+            for p in [self.plot_ref, self.plot_model, self.plot_diff]:
+                p.setXRange(0, n_dist, padding=0)
+                p.setYRange(ang_lo, ang_hi, padding=0)
 
         # 1D min-line profiles
         rR, eR = extract_min_curves(self.session.angles, self.session.distances, GRS_shifted)
@@ -696,7 +801,7 @@ class FitReqGUI(QMainWindow):
             self.ref_r_min = float(np.nanmin(rR) - 0.2 * span)
             self.ref_r_max = float(np.nanmax(rR) + 0.2 * span)
 
-        # Update line plots
+        # Standard 1D plots (tab 1)
         self.plot_rmin.clear()
         self.plot_rmin.plot(self.session.angles, rR, pen=pg.mkPen('b', width=2), name='Reference')
         if rM is not None:
@@ -711,6 +816,95 @@ class FitReqGUI(QMainWindow):
         if self.ref_e_min is not None:
             self.plot_emin.setYRange(self.ref_e_min, self.ref_e_max)
         self.plot_emin.setLabel('left', f'E [{unit}]')
+
+        # Always update stacked profiles tab (tab 2)
+        if GMS is not None:
+            self._update_stacked_1d(GRS_shifted, GMS, fac, unit)
+
+    def _update_stacked_1d(self, GRS_shifted, GMS, fac, unit):
+        """1D profiles: E_ref vs E_model (aligned), E_model decomposed into E_base + E_corr.
+        Left plot: vs angle (at rmin of reference).
+        Right plot: vs distance (at Emin angle of reference, max 10 Å)."""
+        type_params = {}
+        for ityp, spins in self.type_param_spins.items():
+            type_params[ityp] = [s.value() for s in spins]
+        kM = self.spin_kMorse.value(); Lep = self.spin_Lepairs.value()
+        Gm, Gbase, Gcorr = self.session.evaluate_base_and_correction(type_params, kM, Lep)
+
+        # Weights
+        if self.chk_use_weights.isChecked():
+            kcal2eV = 1.0 / ev2kcal
+            kT = self.spin_w_kT.value() * kcal2eV
+            E_clamp_start = self.spin_w_clamp_start.value() * kcal2eV
+            E_clamp_max = self.spin_w_clamp_max.value() * kcal2eV
+        else:
+            kT = 1.0; E_clamp_start = 1e6; E_clamp_max = 1e7
+        E_shifted = self.session.get_shifted_energies()
+        w = compute_fit_weights(E_shifted, kT=kT, E_clamp_start=E_clamp_start, E_clamp_max=E_clamp_max)
+        w = w / w.max()
+        W_grid = self.session.get_weight_grid(w)
+
+        angles = self.session.angles
+        distances = self.session.distances
+
+        # Extract min curves: use reference rmin column index for ALL components
+        # (extract_min_curves independently finds min per grid → different columns → eBase+eCorr ≠ eModel)
+        rR, eR = extract_min_curves(angles, distances, GRS_shifted)
+        # Find column index of min energy per angle from reference
+        has_finite = np.any(np.isfinite(GRS_shifted), axis=1)
+        ir_min = np.full(GRS_shifted.shape[0], -1, dtype=int)
+        ir_min[has_finite] = np.nanargmin(np.where(np.isfinite(GRS_shifted), GRS_shifted, np.inf), axis=1)[has_finite]
+        valid = ir_min >= 0
+        # Sample all grids at the same column index per angle
+        eBase = np.full(len(angles), np.nan)
+        eCorr = np.full(len(angles), np.nan)
+        eModel = np.full(len(angles), np.nan)
+        eBase[valid] = Gbase[valid, ir_min[valid]]
+        eCorr[valid] = Gcorr[valid, ir_min[valid]]
+        eModel[valid] = GMS[valid, ir_min[valid]]
+        _, eW = extract_min_curves(angles, distances, W_grid)
+
+        # Find angle index of global Emin for distance profile
+        iang_emin = int(np.nanargmin(eR)) if np.any(np.isfinite(eR)) else 0
+
+        # Distance profiles at Emin angle (mask distances > 10 Å)
+        d_mask = distances <= 10.0
+        d_ref = GRS_shifted[iang_emin, :] * fac
+        d_base = Gbase[iang_emin, :] * fac
+        d_corr = Gcorr[iang_emin, :] * fac
+        d_model = GMS[iang_emin, :] * fac
+        d_w = W_grid[iang_emin, :]
+
+        # ── Left plot: vs angle (at rmin)
+        self.plot_rmin_stacked.clear()
+        self.plot_rmin_stacked.setTitle("E(angle) at rmin")
+        self.plot_rmin_stacked.setLabel('bottom', 'Angle [deg]')
+        self.plot_rmin_stacked.setLabel('left', f'E [{unit}]')
+        # E_base filled from zero, E_corr stacked on top → together = E_model
+        eBase_f = eBase * fac; eCorr_f = eCorr * fac
+        eBase_f[~np.isfinite(eBase_f)] = 0; eCorr_f[~np.isfinite(eCorr_f)] = 0
+        self.plot_rmin_stacked.plot(angles, eBase_f, pen=pg.mkPen('#4CAF50', width=1.5), name='E_base (iso)',
+            fillLevel=0, brush=pg.mkBrush(76, 175, 80, 80))
+        self.plot_rmin_stacked.plot(angles, eBase_f + eCorr_f, pen=pg.mkPen('#FF9800', width=1.5), name='E_corr (epair)',
+            fillLevel=0, brush=pg.mkBrush(255, 152, 0, 80))
+        # E_ref and E_model as solid lines on top
+        self.plot_rmin_stacked.plot(angles, eR * fac, pen=pg.mkPen('#2196F3', width=2), name='E_ref (DFT)')
+        self.plot_rmin_stacked.plot(angles, eModel * fac, pen=pg.mkPen('#F44336', width=2), name='E_model')
+
+        # ── Right plot: vs distance (at Emin angle, max 10 Å)
+        self.plot_emin_stacked.clear()
+        self.plot_emin_stacked.setTitle("E(distance) at Emin angle")
+        self.plot_emin_stacked.setLabel('bottom', 'Distance [Å]')
+        self.plot_emin_stacked.setLabel('left', f'E [{unit}]')
+        d_plot = distances[d_mask]
+        d_base_f = d_base[d_mask].copy(); d_corr_f = d_corr[d_mask].copy()
+        d_base_f[~np.isfinite(d_base_f)] = 0; d_corr_f[~np.isfinite(d_corr_f)] = 0
+        self.plot_emin_stacked.plot(d_plot, d_base_f, pen=pg.mkPen('#4CAF50', width=1.5), name='E_base (iso)',
+            fillLevel=0, brush=pg.mkBrush(76, 175, 80, 80))
+        self.plot_emin_stacked.plot(d_plot, d_base_f + d_corr_f, pen=pg.mkPen('#FF9800', width=1.5), name='E_corr (epair)',
+            fillLevel=0, brush=pg.mkBrush(255, 152, 0, 80))
+        self.plot_emin_stacked.plot(d_plot, d_ref[d_mask], pen=pg.mkPen('#2196F3', width=2), name='E_ref (DFT)')
+        self.plot_emin_stacked.plot(d_plot, d_model[d_mask], pen=pg.mkPen('#F44336', width=2), name='E_model')
 
     def _eval_epair_basis(self, r, idx, rc, npow, w=0.3, pow_doubling=False):
         """Evaluate basis functions at r for the given dropdown index.

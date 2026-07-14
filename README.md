@@ -174,8 +174,12 @@ FitHBonds/
 │   └── *.py                     # test scripts
 ├── tests/RigidAtomHfunc/        # rigid atom angular function tests
 │   ├── plot_H2O_sp3.py          # visualize sp3 hybrid orbitals of water
+│   ├── vis_local_frames.py      # local frame computation + orbital visualization (matplotlib)
+│   ├── orbital_viewer.html      # WebGL interactive viewer for all 5 molecules
 │   └── h2o_sp3_viewer.html      # WebGL interactive viewer for water sp3 orbitals
-└── doc/status.md                # detailed status & known issues
+└── doc/
+    ├── status.md                # detailed status & known issues
+    └── ideas/angular_hbond_model.md  # design: angular H-bond correction model
 ```
 
 ## Known limitations
@@ -186,6 +190,18 @@ FitHBonds/
 - **Library reloading**: `ctypes.CDLL` with `RTLD_LOCAL` prevents multiple loads in one Python session
 
 See [doc/status.md](doc/status.md) for the full list of what works, what doesn't, and future todos.
+
+## Angular H-bond correction model
+
+The repository includes a design for **anisotropic H-bond corrections** using per-atom rigid orientations (quaternions) and custom angular basis functions. Each atom carries a local frame aligned with its electron pairs or sigma holes, and the H-bond energy takes the form:
+
+```
+E_HB = (c1 + c2 * Y(r̂)) * ρ(|r|)
+```
+
+where `Y` is a custom angular function (`f_xz` for 2-epair atoms like O, `f_z2` for 1-epair/sigma-hole atoms like N, Cl) and `ρ` is a radial decay (Slater or Gaussian). For fitting, this is linearized to 4 independent parameters `[a1, a2, a3, a4]` per atom type.
+
+See [doc/ideas/angular_hbond_model.md](doc/ideas/angular_hbond_model.md) for the full design document.
 
 
 ---

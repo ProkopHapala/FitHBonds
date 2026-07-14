@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>H-Bond Orbital Viewer — (c1 + c2*Y) * rho(r)</title>
+<style>
+body { margin:0; padding:20px; font-family:Arial,sans-serif; background:#1a1a1a; color:#fff; }
+.container { display:flex; gap:20px; flex-wrap:wrap; }
+.canvas-container { flex:1; min-width:300px; max-width:420px; }
+.canvas-wrapper { position:relative; width:100%; padding-bottom:100%; }
+canvas { position:absolute; top:0; left:0; width:100%; height:100%; border:1px solid #444; border-radius:8px; }
+.atom-overlay { pointer-events:none; }
+.controls { flex:0 0 280px; background:#2a2a2a; padding:20px; border-radius:8px; }
+.control-group { margin-bottom:15px; }
+label { display:block; margin-bottom:5px; font-weight:bold; }
+input[type="range"] { width:100%; }
+.value { color:#4CAF50; font-family:monospace; }
+select { width:100%; padding:5px; background:#333; color:#fff; border:1px solid #555; border-radius:4px; }
+.checkbox-group { display:flex; gap:15px; margin-bottom:10px; }
+.checkbox-group label { font-weight:normal; display:flex; align-items:center; gap:5px; }
+h2 { margin-top:0; color:#4CAF50; }
+h1 { color:#4CAF50; }
+.info { font-size:12px; color:#888; margin-top:5px; }
+</style>
+</head>
+<body>
+<h1>H-Bond Orbital Viewer</h1>
+<p style="color:#aaa">Model: (c1 + c2 * Y(r)) * rho(|r|) — Y = f_xz (H2O,CH2O) or f_z2 (HCN,HCl,NH3)</p>
+<div class="container">
+<div class="canvas-container"><h2>XY (z=1.5)</h2><div class="canvas-wrapper"><canvas id="canvasXY"></canvas><canvas id="atomsXY" class="atom-overlay"></canvas></div></div>
+<div class="canvas-container"><h2>XZ (y=0)</h2><div class="canvas-wrapper"><canvas id="canvasXZ"></canvas><canvas id="atomsXZ" class="atom-overlay"></canvas></div></div>
+<div class="canvas-container"><h2>YZ (x=0)</h2><div class="canvas-wrapper"><canvas id="canvasYZ"></canvas><canvas id="atomsYZ" class="atom-overlay"></canvas></div></div>
+<div class="controls">
+<h2>Parameters</h2>
+<div class="control-group"><label>Molecule:</label><select id="molecule"><option value="H2O">H2O (f_xz)</option><option value="CH2O">CH2O (f_xz)</option><option value="HCN">HCN (f_z2)</option><option value="HCl">HCl (f_z2)</option><option value="NH3">NH3 (f_z2)</option></select></div>
+<div class="control-group"><label>c1 (constant): <span id="c1Value" class="value">0.00</span></label><input type="range" id="c1" min="-2.0" max="2.0" step="0.01" value="0.0"></div>
+<div class="control-group"><label>c2 (angular): <span id="c2Value" class="value">1.00</span></label><input type="range" id="c2" min="-2.0" max="2.0" step="0.01" value="1.0"></div>
+<div class="control-group"><label>zeta (radial decay): <span id="zetaValue" class="value">2.00</span></label><input type="range" id="zeta" min="0.3" max="6.0" step="0.1" value="2.0"></div>
+<div class="control-group"><label>scale (contrast): <span id="scaleValue" class="value">1.0</span></label><input type="range" id="scale" min="0.1" max="5.0" step="0.1" value="1.0"></div>
+<div class="control-group"><label>Radial type:</label><div class="checkbox-group"><label><input type="radio" name="radtype" value="exp" checked> Slater exp</label><label><input type="radio" name="radtype" value="gauss"> Gaussian</label></div></div>
+<div class="control-group"><div class="checkbox-group"><label><input type="checkbox" id="amplitude" checked> Amplitude</label><label><input type="checkbox" id="clamp"> Clamp neg</label><label><input type="checkbox" id="sqAngular"> Y²</label></div></div>
+<div class="control-group"><label>Color Scale</label><div class="checkbox-group"><label><input type="radio" name="colormap" value="magma" checked> Magma</label><label><input type="radio" name="colormap" value="diverging"> Diverging</label></div></div>
+</div>
+</div>
+<script>
+// --- Molecule data (local frame coords from vis_local_frames.py output) ---
+const MOLECULES = {
+H2O:  { funcType: 0, atoms: [
+  {x:0,y:0,z:0,e:'O',c:'#ff4444',r:0.15},
+  {x:0,y:-0.758,z:-0.636,e:'H',c:'#ffffff',r:0.08},
+  {x:0,y:0.758,z:-0.636,e:'H',c:'#ffffff',r:0.08},
+  {x:0.408,y:0,z:0.289,e:'E',c:'#ffaa00',r:0.06},
+  {x:-0.408,y:0,z:0.289,e:'E',c:'#ffaa00',r:0.06},
+]},
+CH2O: { funcType: 0, atoms: [
+  {x:0,y:0,z:-1.100,e:'C',c:'#888888',r:0.12},
+  {x:0,y:0,z:0,e:'O',c:'#ff4444',r:0.15},
+  {x:0.900,y:0,z:-1.600,e:'H',c:'#ffffff',r:0.08},
+  {x:-0.900,y:0,z:-1.600,e:'H',c:'#ffffff',r:0.08},
+  {x:0.433,y:0,z:0.250,e:'E',c:'#ffaa00',r:0.06},
+  {x:-0.433,y:0,z:0.250,e:'E',c:'#ffaa00',r:0.06},
+]},
+HCN:  { funcType: 1, atoms: [
+  {x:0,y:0,z:-2.223,e:'H',c:'#ffffff',r:0.08},
+  {x:0,y:0,z:-1.153,e:'C',c:'#888888',r:0.12},
+  {x:0,y:0,z:0,e:'N',c:'#4444ff',r:0.15},
+  {x:0,y:0,z:0.500,e:'E',c:'#ffaa00',r:0.06},
+]},
+HCl:  { funcType: 1, atoms: [
+  {x:0,y:0,z:-1.275,e:'H',c:'#ffffff',r:0.08},
+  {x:0,y:0,z:0,e:'Cl',c:'#44ff44',r:0.18},
+  {x:0,y:0,z:0.500,e:'E+',c:'#ff00ff',r:0.08},
+]},
+NH3:  { funcType: 1, atoms: [
+  {x:0,y:0,z:0,e:'N',c:'#4444ff',r:0.15},
+  {x:0.941,y:0,z:-0.426,e:'H',c:'#ffffff',r:0.08},
+  {x:-0.470,y:-0.814,z:-0.426,e:'H',c:'#ffffff',r:0.08},
+  {x:-0.470,y:0.814,z:-0.426,e:'H',c:'#ffffff',r:0.08},
+  {x:0,y:0,z:0.500,e:'E',c:'#ffaa00',r:0.06},
+]},
+};
+const coordRange = 3.0;
+const zShift = 1.5;
+
+// --- Canvas setup ---
+const planes = ['XY','XZ','YZ'];
+const canvases = {}, gls = {}, atomCtxs = {}, atomCanvases = {};
+planes.forEach(p => {
+  canvases[p] = document.getElementById('canvas'+p);
+  gls[p] = canvases[p].getContext('webgl');
+  atomCanvases[p] = document.getElementById('atoms'+p);
+  atomCtxs[p] = atomCanvases[p].getContext('2d');
+});
+
+function resizeCanvas(canvas) {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = rect.width * window.devicePixelRatio;
+  canvas.height = rect.height * window.devicePixelRatio;
+}
+planes.forEach(p => { resizeCanvas(canvases[p]); resizeCanvas(atomCanvases[p]); });
+
+// --- Draw atoms overlay ---
+function drawAtoms(plane) {
+  const ctx = atomCtxs[plane];
+  const canvas = atomCanvases[plane];
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.save();
+  ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+  const dw = canvas.width / window.devicePixelRatio;
+  const dh = canvas.height / window.devicePixelRatio;
+  const scale = Math.min(dw, dh) / (2 * coordRange);
+  // axes
+  ctx.strokeStyle = '#666'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(dw/2, dh/2); ctx.lineTo(dw/2 + coordRange*scale, dh/2);
+  ctx.moveTo(dw/2, dh/2); ctx.lineTo(dw/2, dh/2 - coordRange*scale);
+  ctx.stroke();
+  ctx.fillStyle = '#888'; ctx.font = '12px Arial';
+  const xLabel = plane === 'YZ' ? 'y' : 'x';
+  const yLabel = plane === 'XY' ? 'y' : 'z';
+  ctx.fillText(xLabel, dw/2 + coordRange*scale + 5, dh/2 + 4);
+  ctx.fillText(yLabel, dw/2 + 4, dh/2 - coordRange*scale - 5);
+  // atoms
+  const molName = document.getElementById('molecule').value;
+  const atoms = MOLECULES[molName].atoms;
+  for (const a of atoms) {
+    let px, py;
+    if (plane === 'XY') { px = a.x; py = a.y; }
+    else if (plane === 'XZ') { px = a.x; py = a.z; }
+    else { px = a.y; py = a.z; }
+    const cx = dw/2 + px * scale;
+    const cy = dh/2 - py * scale;
+    const rad = a.r * scale;
+    ctx.beginPath(); ctx.arc(cx, cy, rad, 0, 2*Math.PI);
+    ctx.fillStyle = a.c; ctx.fill();
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px Arial';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(a.e, cx, cy);
+  }
+  ctx.restore();
+}
+
+// --- Shader ---
+const vsSource = `attribute vec2 a_position; varying vec2 v_uv;
+void main(){ v_uv = a_position*0.5+0.5; gl_Position = vec4(a_position,0.0,1.0); }`;
+
+const fsSource = `
+precision highp float;
+varying vec2 v_uv;
+uniform float u_c1, u_c2, u_zeta, u_scale;
+uniform int u_funcType; // 0=f_xz, 1=f_z2
+uniform int u_radType;  // 0=exp, 1=gauss
+uniform int u_amplitude, u_clamp, u_diverging, u_sqAngular;
+uniform int u_plane; // 0=XY, 1=XZ, 2=YZ
+uniform float u_zShift;
+
+const float PI = 3.14159265359;
+
+float angular_func(vec3 pos, int ftype) {
+  float x = pos.x, y = pos.y, z = pos.z;
+  float r2 = x*x + y*y + z*z + 1e-30;
+  if (z <= 0.0) return 0.0;
+  if (ftype == 0) { // f_xz: sqrt(15/4pi) * |x|*z / r^2
+    return sqrt(15.0/(4.0*PI)) * abs(x) * z / r2;
+  } else { // f_z2: sqrt(5/16pi) * z^2 / r^2
+    return sqrt(5.0/(16.0*PI)) * z*z / r2;
+  }
+}
+
+float radial(float r, float zeta, int radType) {
+  float l = 2.0; // d-type
+  if (radType == 0) return pow(r, l) * exp(-zeta * r);
+  else return pow(r, l) * exp(-zeta * r * r);
+}
+
+vec3 cmap_magma(float t) {
+  t = clamp(t, 0.0, 1.0);
+  vec3 c;
+  if (t < 0.25) c = mix(vec3(0.0,0.0,0.0), vec3(0.168,0.0,0.1), t*4.0);
+  else if (t < 0.5) c = mix(vec3(0.168,0.0,0.1), vec3(0.525,0.0,0.35), (t-0.25)*4.0);
+  else if (t < 0.75) c = mix(vec3(0.525,0.0,0.35), vec3(0.836,0.24,0.31), (t-0.5)*4.0);
+  else c = mix(vec3(0.836,0.24,0.31), vec3(1.0,0.937,0.565), (t-0.75)*4.0);
+  return c;
+}
+
+vec3 cmap_diverging(float t) {
+  t = clamp(t, 0.0, 1.0);
+  if (t < 0.5) return mix(vec3(0.0,0.0,1.0), vec3(1.0,1.0,1.0), t*2.0);
+  else return mix(vec3(1.0,1.0,1.0), vec3(1.0,0.0,0.0), (t-0.5)*2.0);
+}
+
+void main() {
+  vec2 uv = (v_uv - 0.5) * 2.0 * ${coordRange.toFixed(1)};
+  vec3 pos;
+  if (u_plane == 0) pos = vec3(uv.x, uv.y, u_zShift); // XY at z=zShift
+  else if (u_plane == 1) pos = vec3(uv.x, 0.0, uv.y);  // XZ at y=0
+  else pos = vec3(0.0, uv.x, uv.y);                     // YZ at x=0
+
+  float r = length(pos) + 1e-6;
+  float Y = angular_func(pos, u_funcType);
+  if (u_sqAngular == 1) Y = Y * Y;
+  float rho = radial(r, u_zeta, u_radType);
+  float model = (u_c1 + u_c2 * Y) * rho;
+
+  if (u_clamp == 1) model = max(model, 0.0);
+
+  float t;
+  if (u_amplitude == 1) {
+    float maxVal = 0.5 / u_scale;
+    t = (model / maxVal) * 0.5 + 0.5;
+  } else {
+    float maxVal = 0.1 / u_scale;
+    t = model * model / maxVal;
+  }
+
+  vec3 color;
+  if (u_diverging == 1 || u_amplitude == 1) color = cmap_diverging(t);
+  else color = cmap_magma(t);
+  gl_FragColor = vec4(color, 1.0);
+}
+`;
+
+function compileShader(gl, src, type) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s)); return null; }
+  return s;
+}
+function createProgram(gl, vs, fs) {
+  const v = compileShader(gl, vs, gl.VERTEX_SHADER);
+  const f = compileShader(gl, fs, gl.FRAGMENT_SHADER);
+  const p = gl.createProgram();
+  gl.attachShader(p, v); gl.attachShader(p, f); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); return null; }
+  return p;
+}
+
+const positions = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+const programs = {}, locs = {}, buffers = {};
+planes.forEach(p => {
+  programs[p] = createProgram(gls[p], vsSource, fsSource);
+  buffers[p] = gls[p].createBuffer();
+  gls[p].bindBuffer(gls[p].ARRAY_BUFFER, buffers[p]);
+  gls[p].bufferData(gls[p].ARRAY_BUFFER, positions, gls[p].STATIC_DRAW);
+  locs[p] = {
+    position: gls[p].getAttribLocation(programs[p], 'a_position'),
+    c1: gls[p].getUniformLocation(programs[p], 'u_c1'),
+    c2: gls[p].getUniformLocation(programs[p], 'u_c2'),
+    zeta: gls[p].getUniformLocation(programs[p], 'u_zeta'),
+    scale: gls[p].getUniformLocation(programs[p], 'u_scale'),
+    funcType: gls[p].getUniformLocation(programs[p], 'u_funcType'),
+    radType: gls[p].getUniformLocation(programs[p], 'u_radType'),
+    amplitude: gls[p].getUniformLocation(programs[p], 'u_amplitude'),
+    clamp: gls[p].getUniformLocation(programs[p], 'u_clamp'),
+    sqAngular: gls[p].getUniformLocation(programs[p], 'u_sqAngular'),
+    diverging: gls[p].getUniformLocation(programs[p], 'u_diverging'),
+    plane: gls[p].getUniformLocation(programs[p], 'u_plane'),
+    zShift: gls[p].getUniformLocation(programs[p], 'u_zShift'),
+  };
+});
+
+function render() {
+  const c1 = parseFloat(document.getElementById('c1').value);
+  const c2 = parseFloat(document.getElementById('c2').value);
+  const zeta = parseFloat(document.getElementById('zeta').value);
+  const scale = parseFloat(document.getElementById('scale').value);
+  const molName = document.getElementById('molecule').value;
+  const funcType = MOLECULES[molName].funcType;
+  const radType = document.querySelector('input[name="radtype"]:checked').value === 'gauss' ? 1 : 0;
+  const amplitude = document.getElementById('amplitude').checked;
+  const clamp = document.getElementById('clamp').checked;
+  const sqAngular = document.getElementById('sqAngular').checked;
+  const diverging = document.querySelector('input[name="colormap"]:checked').value === 'diverging';
+
+  document.getElementById('c1Value').textContent = c1.toFixed(2);
+  document.getElementById('c2Value').textContent = c2.toFixed(2);
+  document.getElementById('zetaValue').textContent = zeta.toFixed(2);
+  document.getElementById('scaleValue').textContent = scale.toFixed(1);
+
+  planes.forEach((p, i) => {
+    const gl = gls[p], prog = programs[p], loc = locs[p];
+    gl.viewport(0, 0, canvases[p].width, canvases[p].height);
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffers[p]);
+    gl.enableVertexAttribArray(loc.position);
+    gl.vertexAttribPointer(loc.position, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform1f(loc.c1, c1);
+    gl.uniform1f(loc.c2, c2);
+    gl.uniform1f(loc.zeta, zeta);
+    gl.uniform1f(loc.scale, scale);
+    gl.uniform1i(loc.funcType, funcType);
+    gl.uniform1i(loc.radType, radType);
+    gl.uniform1i(loc.amplitude, amplitude ? 1 : 0);
+    gl.uniform1i(loc.clamp, clamp ? 1 : 0);
+    gl.uniform1i(loc.sqAngular, sqAngular ? 1 : 0);
+    gl.uniform1i(loc.diverging, diverging ? 1 : 0);
+    gl.uniform1i(loc.plane, i);
+    gl.uniform1f(loc.zShift, zShift);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  });
+
+  planes.forEach(p => drawAtoms(p));
+}
+
+// --- Event listeners ---
+['c1','c2','zeta','scale'].forEach(id => document.getElementById(id).addEventListener('input', render));
+document.getElementById('molecule').addEventListener('change', render);
+document.querySelectorAll('input[name="radtype"]').forEach(r => r.addEventListener('change', render));
+document.getElementById('amplitude').addEventListener('change', render);
+document.getElementById('clamp').addEventListener('change', render);
+document.getElementById('sqAngular').addEventListener('change', render);
+document.querySelectorAll('input[name="colormap"]').forEach(r => r.addEventListener('change', render));
+
+window.addEventListener('resize', () => {
+  planes.forEach(p => { resizeCanvas(canvases[p]); resizeCanvas(atomCanvases[p]); });
+  render();
+});
+
+render();
+</script>
+</body>
+</html>
