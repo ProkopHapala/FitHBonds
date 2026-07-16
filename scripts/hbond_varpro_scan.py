@@ -70,8 +70,16 @@ def result_metrics(path: Path, minimum_window: float) -> tuple[float, float, int
     return rmse, low_rmse, int(np.count_nonzero(fit_mask)), int(np.count_nonzero(low_mask))
 
 
+def log_tail(path: Path, lines: int = 40) -> str:
+    with path.open(errors="replace") as handle:
+        content = handle.readlines()
+    return "".join(content[-lines:])
+
+
 def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, str]:
     temporary = output.with_suffix(".tmp.npz")
+    log_path = output.parent.parent / "logs" / output.with_suffix(".log").name
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable, str(DRIVER),
         "--lepairs", str(task.lepairs),
@@ -101,13 +109,14 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         command.append("--epair-only")
 
     try:
-        completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with log_path.open("w") as log:
+            completed = subprocess.run(command, text=True, stdout=log, stderr=subprocess.STDOUT)
         if completed.returncode != 0:
-            raise RuntimeError(completed.stdout)
+            raise RuntimeError(f"see {log_path}\n{log_tail(log_path)}")
         os.replace(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
-    return output, completed.stdout
+    return output, str(log_path)
 
 
 def parse_arguments() -> argparse.Namespace:
