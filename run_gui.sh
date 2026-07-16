@@ -5,7 +5,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CPP_DIR="$REPO_DIR/cpp"
 TEST_DIR="$REPO_DIR/tests/tFitREQ"
 
-DATA_DIR="/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/"
+DATA_DIR="/home/niko/work/HBOND/REFERENCE/2-pairs_small_small/4-to_firecore/confs_wb97m/"
 
 # Build: symlink cpp/Build -> Build-asan or Build-opt, then compile
 BUILD_VARIANT=$([ "${ASAN:-}" = "1" ] && echo "asan" || echo "opt")
