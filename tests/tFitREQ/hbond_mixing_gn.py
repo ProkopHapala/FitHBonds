@@ -174,6 +174,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
+    parser.add_argument("--epair-only", action="store_true", help="omit Hcorr and fit only the linear Epair channels")
     parser.add_argument("--unbounded-epair", action="store_true", help="allow Epair coefficients of either sign (diagnostic only)")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--atom-types", type=Path, default=FIT_DIR / "data" / "AtomTypes.dat")
@@ -238,7 +239,7 @@ def main() -> None:
                 for basis_col in range(col, col + basis_columns):
                     epair_cols.append(basis_col)
                     epair_sign_by_col[basis_col] = sign
-            elif kind == 2:
+            elif kind == 2 and not args.epair_only:
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))
                 else:
@@ -247,7 +248,7 @@ def main() -> None:
         if missing_h_types:
             missing_names = ", ".join(names[index] for index in sorted(missing_h_types) if index not in h_indices)
             raise SystemExit(f"--h must include every active Hcorr type; missing: {missing_names}")
-        if not h_pairs:
+        if not h_pairs and not args.epair_only:
             raise SystemExit("no Hcorr type pairs match --h values")
 
         refs = fit.export_Erefs(n=nsamples)
@@ -258,14 +259,16 @@ def main() -> None:
         if not np.any(fit_mask):
             raise SystemExit("energy cutoff excluded every sample")
 
-        relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs)
+        relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs) if h_pairs else {}
         if args.unbounded_epair:
             lower = upper = None
         else:
             lower = np.asarray([0.0 if epair_sign_by_col[col] > 0.0 else -np.inf for col in epair_cols])
             upper = np.asarray([np.inf if epair_sign_by_col[col] > 0.0 else 0.0 for col in epair_cols])
         print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-columns={len(epair_cols)}")
-        if fixed:
+        if args.epair_only:
+            print("mode: Epair-only (Hcorr omitted)")
+        elif fixed:
             print("fixed H gauge: " + ", ".join(f"{list(hvalues)[index]}={value:g}" for index, value in fixed.items()))
         else:
             print("WARNING: no --fix-h gauge; individual H values may be scale-degenerate")
@@ -273,10 +276,17 @@ def main() -> None:
         for (ia, ib), value in relaxed.items():
             print(f"  {list(hvalues)[ia]} * {list(hvalues)[ib]} = {value:.8g}")
 
-        h, beta, rmse = fit_mixing(phi[fit_mask], target[fit_mask], h_pairs, epair_cols, h0, args.iterations, fixed, lower, upper)
-        print("final H values:")
-        for name, value in zip(hvalues, h, strict=True):
-            print(f"  {name} = {value:.10g}")
+        if args.epair_only:
+            h = h0
+            beta = solve_epair(phi[fit_mask][:, epair_cols], target[fit_mask], lower, upper)
+            residual = target[fit_mask] - phi[fit_mask][:, epair_cols] @ beta
+            rmse = float(np.sqrt(np.mean(residual * residual)))
+        else:
+            h, beta, rmse = fit_mixing(phi[fit_mask], target[fit_mask], h_pairs, epair_cols, h0, args.iterations, fixed, lower, upper)
+        if not args.epair_only:
+            print("final H values:")
+            for name, value in zip(hvalues, h, strict=True):
+                print(f"  {name} = {value:.10g}")
         print(f"final fit RMSE: {rmse * EV_TO_KCAL:.6f} kcal/mol")
 
         if args.output:
