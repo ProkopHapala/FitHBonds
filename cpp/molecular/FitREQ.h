@@ -313,6 +313,13 @@ class FitREQ { public:
     std::vector<PairFit> pairFits;
     int nPairCols = 0; ///< total number of linear correction columns across all type pairs
 
+    /// Independent channel layout for the variable-projection workflow.  Unlike
+    /// pairFits above, this preserves the Epair-type/host-type distinction and
+    /// adds one linear Hcorr column per real-atom type pair.
+    struct LinearPairFit{ int epairCol=-1; int hcorrCol=-1; };
+    std::vector<LinearPairFit> linearPairFits;
+    int nLinearCols = 0;
+
     // parameters
     int    iWeightModel    = 1;    // weight of model energy 1=linear, 2=cubic_smooth_step  
     double EmodelCut       = 10.0; // sample model energy when we consider it too repulsive and ignore it during fitting
@@ -1269,6 +1276,118 @@ void buildPairFits(){
             nPairCols += getNEpair();
         }
     }
+}
+
+/// @brief Build the channel-resolved design layout used by the variable-projection path.
+/// Epair columns are keyed by (epair type, real-atom type).  Hcorr columns are keyed by
+/// canonical real-atom type pairs and represent the single product H_i*H_j.
+void buildLinearPairFits(){
+    linearPairFits.assign(ntype*ntype, LinearPairFit{});
+    nLinearCols=0;
+    for(const Atoms* atoms : samples){
+        const AddedData* adata=(const AddedData*)atoms->userData;
+        for(int i=atoms->n0; i<atoms->natoms; i++){
+            const bool bEpi=adata->host[i]>=0;
+            const int ti=atoms->atypes[i];
+            for(int j=0; j<atoms->n0; j++){
+                const bool bEpj=adata->host[j]>=0;
+                const int tj=atoms->atypes[j];
+                if(bEpi!=bEpj){
+                    const int te=bEpi ? ti : tj;
+                    const int ta=bEpi ? tj : ti;
+                    LinearPairFit& fit=linearPairFits[te*ntype+ta];
+                    if(fit.epairCol<0){ fit.epairCol=nLinearCols; nLinearCols+=getNEpair(); }
+                }else if(!bEpi){
+                    const int tlo=(ti<tj)?ti:tj;
+                    const int thi=(ti<tj)?tj:ti;
+                    LinearPairFit& fit=linearPairFits[tlo*ntype+thi];
+                    if((typeREQs[ti].w*typeREQs[tj].w<0.0) && (fit.hcorrCol<0)){
+                        fit.hcorrCol=nLinearCols++;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// @brief Fixed real-atom Morse+Coulomb energy without Hcorr or any Epair interaction.
+/// This is the physically fixed baseline for the channel-resolved linear design.
+double evalSampleBaseMorseCoul(int isamp)const{
+    const Atoms* atoms=samples[isamp];
+    const AddedData* adata=(const AddedData*)atoms->userData;
+    alignas(32) double Qs[atoms->natoms];
+    alignas(32) Vec3d apos[atoms->natoms];
+    fillTempArrays(atoms, apos, Qs);
+    double E=0.0;
+    for(int i=atoms->n0; i<atoms->natoms; i++){
+        if(adata->host[i]>=0) continue;
+        const Quat4d& REQi=typeREQs[atoms->atypes[i]];
+        for(int j=0; j<atoms->n0; j++){
+            if(adata->host[j]>=0) continue;
+            const Quat4d& REQj=typeREQs[atoms->atypes[j]];
+            const double r=(apos[j]-apos[i]).norm();
+            const double e=exp(-kMorse*(r-(REQi.x+REQj.x)));
+            E += REQi.y*REQj.y*(e*e-2.0*e) + Qs[i]*Qs[j]*COULOMB_CONST/r;
+        }
+    }
+    return E;
+}
+
+/// @brief Evaluate a channel-resolved linear row: H1/H2 pair-product and Epair basis terms.
+/// hkind=1 gives eps*exp(-2*k*(r-R0)); hkind=2 gives 2*eps*exp(-k*(r-R0)).
+void evalSampleLinearPhi(int isamp, int hkind, double* phi, int npar)const{
+    if(hkind!=1 && hkind!=2){ printf("ERROR evalSampleLinearPhi: hkind=%i (expected 1 or 2)\n",hkind); abort(); }
+    const Atoms* atoms=samples[isamp];
+    const AddedData* adata=(const AddedData*)atoms->userData;
+    for(int p=0;p<npar;p++) phi[p]=0.0;
+    alignas(32) double Qs[atoms->natoms];
+    alignas(32) Vec3d apos[atoms->natoms];
+    fillTempArrays(atoms, apos, Qs);
+    const int npow=getNEpair();
+    std::vector<double> zeroCoefs(npow,0.0), dEdcoef(npow,0.0);
+    for(int i=atoms->n0; i<atoms->natoms; i++){
+        const bool bEpi=adata->host[i]>=0;
+        const int ti=atoms->atypes[i];
+        for(int j=0; j<atoms->n0; j++){
+            const bool bEpj=adata->host[j]>=0;
+            const int tj=atoms->atypes[j];
+            const double r=(apos[j]-apos[i]).norm();
+            if(bEpi!=bEpj){
+                const int te=bEpi ? ti : tj;
+                const int ta=bEpi ? tj : ti;
+                const LinearPairFit& fit=linearPairFits[te*ntype+ta];
+                if(fit.epairCol<0) continue;
+                getEpairSR(r,zeroCoefs.data(),0.0,dEdcoef.data());
+                for(int p=0;p<npow;p++) phi[fit.epairCol+p]+=dEdcoef[p];
+            }else if(!bEpi){
+                const int tlo=(ti<tj)?ti:tj;
+                const int thi=(ti<tj)?tj:ti;
+                const LinearPairFit& fit=linearPairFits[tlo*ntype+thi];
+                if(fit.hcorrCol<0) continue;
+                const Quat4d& REQi=typeREQs[ti];
+                const Quat4d& REQj=typeREQs[tj];
+                const double e=exp(-kMorse*(r-(REQi.x+REQj.x)));
+                phi[fit.hcorrCol] += REQi.y*REQj.y*((hkind==1) ? e*e : 2.0*e);
+            }
+        }
+    }
+}
+
+/// @brief Stream normal equations for the channel-resolved Hcorr + Epair design.
+void buildNormalEqsLinear(int hkind, double* ATWA, double* ATWb, double& sumWB2)const{
+    if(epairBasisType<=0){ printf("ERROR buildNormalEqsLinear: epairBasisType=%i not linear\n",epairBasisType); abort(); }
+    const int npar=nLinearCols;
+    for(int i=0;i<npar*npar;i++) ATWA[i]=0.0;
+    for(int i=0;i<npar;i++) ATWb[i]=0.0;
+    sumWB2=0.0;
+    std::vector<double> phi(npar);
+    for(int isamp=0;isamp<samples.size();isamp++){
+        const double w=weights ? weights[isamp] : 1.0;
+        if(!(w>=0.0) || !std::isfinite(w)) continue;
+        evalSampleLinearPhi(isamp,hkind,phi.data(),npar);
+        accumNormalEqs(npar,phi.data(),samples[isamp]->Energy-evalSampleBaseMorseCoul(isamp),w,ATWA,ATWb,sumWB2);
+    }
+    for(int p=0;p<npar;p++) for(int q=0;q<p;q++) ATWA[q*npar+p]=ATWA[p*npar+q];
 }
 
 /// @brief Baseline cross-fragment energy = real-real Morse+Coulomb + epair-real Coulomb
@@ -3291,4 +3410,3 @@ void updateAllEpairPositions( int i0, int i1 ){
 
 
 #endif
-

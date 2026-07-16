@@ -189,6 +189,11 @@ double evalSampleBaseAtoms(int isamp){
     return W.evalSampleBaseAtoms(isamp);
 }
 
+/// @brief Fixed real-atom Morse+Coulomb baseline, excluding Hcorr and all Epair terms.
+double evalSampleBaseMorseCoul(int isamp){
+    return W.evalSampleBaseMorseCoul(isamp);
+}
+
 /// @brief Set epair basis type (>0: linear 1=polyExp,2=polyGauss,3=smoothstep; <0: nonlinear -1=gauss,-2=exp,-3=fcLorentz) and power/npow
 void setEpairBasis(int ibasis, int npow){
     W.epairBasisType = ibasis;
@@ -231,6 +236,55 @@ int getPairFitsMapping(int* te_out, int* ta_out, int* col_out){
                 if(te_out) te_out[n] = te;
                 if(ta_out) ta_out[n] = ta;
                 if(col_out) col_out[n] = col;
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+/// @brief Number of columns in the channel-resolved Hcorr + Epair linear design.
+int getNLinearCols(){
+    W.buildLinearPairFits();
+    return W.nLinearCols;
+}
+
+/// @brief Build normal equations for a channel-resolved linear Hcorr/Epair model.
+/// hkind=1 is the H1 repulsive exponential; hkind=2 is the H2 attractive exponential.
+double buildNormalEqs_HcorrEpair(int hkind, int npar, double* ATWA, double* ATWb){
+    W.buildLinearPairFits();
+    if(npar!=W.nLinearCols){ printf("ERROR buildNormalEqs_HcorrEpair(): npar=%i expected=%i\n",npar,W.nLinearCols); abort(); }
+    double sumWB2;
+    W.buildNormalEqsLinear(hkind,ATWA,ATWb,sumWB2);
+    return sumWB2;
+}
+
+/// @brief Evaluate one row of the channel-resolved Hcorr/Epair design matrix.
+void evalSamplePhi_HcorrEpair(int isamp, int hkind, int npar, double* phi){
+    W.buildLinearPairFits();
+    if(npar!=W.nLinearCols){ printf("ERROR evalSamplePhi_HcorrEpair(): npar=%i expected=%i\n",npar,W.nLinearCols); abort(); }
+    W.evalSampleLinearPhi(isamp,hkind,phi,npar);
+}
+
+/// @brief Export channel layout. kind=1 Epair type/host type; kind=2 Hcorr real-atom pair.
+int getLinearFitsMapping(int* kind_out, int* type1_out, int* type2_out, int* col_out){
+    W.buildLinearPairFits();
+    int n=0;
+    for(int t1=0;t1<W.ntype;t1++){
+        for(int t2=0;t2<W.ntype;t2++){
+            const FitREQ::LinearPairFit& fit=W.linearPairFits[t1*W.ntype+t2];
+            if(fit.epairCol>=0){
+                if(kind_out) kind_out[n]=1;
+                if(type1_out) type1_out[n]=t1;
+                if(type2_out) type2_out[n]=t2;
+                if(col_out) col_out[n]=fit.epairCol;
+                n++;
+            }
+            if(fit.hcorrCol>=0){
+                if(kind_out) kind_out[n]=2;
+                if(type1_out) type1_out[n]=t1;
+                if(type2_out) type2_out[n]=t2;
+                if(col_out) col_out[n]=fit.hcorrCol;
                 n++;
             }
         }

@@ -206,6 +206,12 @@ def evalSampleBaseAtoms(isamp):
     """Fixed atom-only Morse+Coulomb cross-fragment energy for sample isamp."""
     return lib.evalSampleBaseAtoms(isamp)
 
+lib.evalSampleBaseMorseCoul.argtypes = [c_int]
+lib.evalSampleBaseMorseCoul.restype = c_double
+def evalSampleBaseMorseCoul(isamp):
+    """Fixed real-atom Morse+Coulomb energy, excluding Hcorr and Epair terms."""
+    return lib.evalSampleBaseMorseCoul(isamp)
+
 # void setEpairBasis(int ibasis, int npow)
 lib.setEpairBasis.argtypes = [c_int, c_int]
 lib.setEpairBasis.restype = None
@@ -262,6 +268,49 @@ def getPairFitsMapping():
     col = np.zeros(n, dtype=np.int32)
     lib.getPairFitsMapping(te.ctypes.data_as(c_int_p), ta.ctypes.data_as(c_int_p), col.ctypes.data_as(c_int_p))
     return list(zip(te.tolist(), ta.tolist(), col.tolist()))
+
+lib.getNLinearCols.argtypes = []
+lib.getNLinearCols.restype = c_int
+def getNLinearCols():
+    """Return columns in the channel-resolved Hcorr + Epair linear design."""
+    return lib.getNLinearCols()
+
+lib.buildNormalEqs_HcorrEpair.argtypes = [c_int, c_int, c_double_p, c_double_p]
+lib.buildNormalEqs_HcorrEpair.restype = c_double
+def buildNormalEqs_HcorrEpair(hkind=1):
+    """Build normal equations for H1/H2 pair-product and Epair channel coefficients.
+
+    ``hkind=1`` is H1 and ``hkind=2`` is H2.  The Hcorr coefficient is the
+    directly fitted pair product H_i*H_j; Epair coefficients are independent
+    for each Epair-type/host-type channel.
+    """
+    npar = getNLinearCols()
+    ATWA = np.zeros((npar, npar))
+    ATWb = np.zeros(npar)
+    sumWB2 = lib.buildNormalEqs_HcorrEpair(hkind, npar, _np_as(ATWA,c_double_p), _np_as(ATWb,c_double_p))
+    return ATWA, ATWb, sumWB2
+
+lib.evalSamplePhi_HcorrEpair.argtypes = [c_int, c_int, c_int, c_double_p]
+lib.evalSamplePhi_HcorrEpair.restype = None
+def evalSamplePhi_HcorrEpair(isamp, hkind=1, npar=None):
+    """Return one channel-resolved Hcorr/Epair design row."""
+    if npar is None: npar = getNLinearCols()
+    phi = np.zeros(npar)
+    lib.evalSamplePhi_HcorrEpair(isamp, hkind, npar, _np_as(phi,c_double_p))
+    return phi
+
+lib.getLinearFitsMapping.argtypes = [c_int_p, c_int_p, c_int_p, c_int_p]
+lib.getLinearFitsMapping.restype = c_int
+def getLinearFitsMapping():
+    """Return ``(kind, type1, type2, col)`` rows for the new linear design."""
+    n = lib.getLinearFitsMapping(None, None, None, None)
+    if n <= 0: return []
+    kind = np.zeros(n, dtype=np.int32)
+    type1 = np.zeros(n, dtype=np.int32)
+    type2 = np.zeros(n, dtype=np.int32)
+    col = np.zeros(n, dtype=np.int32)
+    lib.getLinearFitsMapping(kind.ctypes.data_as(c_int_p), type1.ctypes.data_as(c_int_p), type2.ctypes.data_as(c_int_p), col.ctypes.data_as(c_int_p))
+    return list(zip(kind.tolist(), type1.tolist(), type2.tolist(), col.tolist()))
     
 # double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
 lib.run.argtypes  = [c_int, c_int, c_int, c_double, c_double, c_double, c_double, c_bool]
