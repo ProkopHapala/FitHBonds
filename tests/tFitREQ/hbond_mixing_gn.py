@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from scipy.optimize import lsq_linear
 
 
 EV_TO_KCAL = 23.060547831
@@ -36,6 +37,15 @@ def type_names(path: Path) -> list[str]:
         if len(fields) >= 13:
             names.append(fields[0])
     return names
+
+
+def type_h_parameters(path: Path) -> dict[str, float]:
+    values: dict[str, float] = {}
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if fields and not fields[0].startswith("#") and len(fields) >= 13:
+            values[fields[0]] = float(fields[12])
+    return values
 
 
 def parse_h_values(values: list[str]) -> dict[str, float]:
@@ -71,10 +81,15 @@ def join_xyz(paths: list[Path]) -> Path:
     return Path(handle.name)
 
 
-def solve_epair(B: np.ndarray, target: np.ndarray) -> np.ndarray:
+def solve_epair(B: np.ndarray, target: np.ndarray, lower: np.ndarray | None, upper: np.ndarray | None) -> np.ndarray:
     if B.shape[1] == 0:
         return np.zeros(0)
-    return np.linalg.lstsq(B, target, rcond=1e-12)[0]
+    if lower is None or upper is None:
+        return np.linalg.lstsq(B, target, rcond=1e-12)[0]
+    scales = np.linalg.norm(B, axis=0)
+    scales[scales == 0.0] = 1.0
+    result = lsq_linear(B / scales, target, bounds=(lower * scales, upper * scales), tol=1e-10)
+    return result.x / scales
 
 
 def h_model_and_jacobian(phi_h: np.ndarray, h_pairs: list[tuple[int, int, int]], h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -97,7 +112,7 @@ def relaxed_pair_products(phi: np.ndarray, target: np.ndarray, h_pairs: list[tup
     return {(ia, ib): float(coef[col]) for col, ia, ib in h_pairs}
 
 
-def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_cols: list[int], h0: np.ndarray, niter: int, fixed: dict[int, float]) -> tuple[np.ndarray, np.ndarray, float]:
+def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_cols: list[int], h0: np.ndarray, niter: int, fixed: dict[int, float], lower: np.ndarray | None, upper: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, float]:
     h = h0.copy()
     signs = np.sign(h)
     if np.any(signs == 0.0):
@@ -107,7 +122,7 @@ def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int
 
     for iteration in range(niter):
         hcorr, jac = h_model_and_jacobian(phi, h_pairs, h)
-        beta = solve_epair(B, target - hcorr)
+        beta = solve_epair(B, target - hcorr, lower, upper)
         residual = target - hcorr - B @ beta
         rmse = float(np.sqrt(np.mean(residual * residual)))
 
@@ -126,7 +141,7 @@ def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int
                 scale *= 0.5
                 continue
             trial_hcorr, _ = h_model_and_jacobian(phi, h_pairs, trial)
-            trial_beta = solve_epair(B, target - trial_hcorr)
+            trial_beta = solve_epair(B, target - trial_hcorr, lower, upper)
             trial_residual = target - trial_hcorr - B @ trial_beta
             trial_rmse = float(np.sqrt(np.mean(trial_residual * trial_residual)))
             if trial_rmse < rmse:
@@ -139,7 +154,7 @@ def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int
             break
 
     hcorr, _ = h_model_and_jacobian(phi, h_pairs, h)
-    beta = solve_epair(B, target - hcorr)
+    beta = solve_epair(B, target - hcorr, lower, upper)
     residual = target - hcorr - B @ beta
     return h, beta, float(np.sqrt(np.mean(residual * residual)))
 
@@ -159,6 +174,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
+    parser.add_argument("--unbounded-epair", action="store_true", help="allow Epair coefficients of either sign (diagnostic only)")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--atom-types", type=Path, default=FIT_DIR / "data" / "AtomTypes.dat")
     parser.add_argument("--element-types", type=Path, default=FIT_DIR / "data" / "ElementTypes.dat")
@@ -176,6 +192,7 @@ def main() -> None:
         raise SystemExit("missing XYZ scans:\n" + "\n".join(missing))
 
     names = type_names(args.atom_types)
+    h_parameters = type_h_parameters(args.atom_types)
     h_indices: dict[int, int] = {}
     for index, (name, value) in enumerate(hvalues.items()):
         if name not in names:
@@ -210,11 +227,17 @@ def main() -> None:
         mapping = fit.getLinearFitsMapping()
         h_pairs: list[tuple[int, int, int]] = []
         epair_cols: list[int] = []
+        epair_sign_by_col: dict[int, float] = {}
         missing_h_types: set[int] = set()
         basis_columns = 2 if args.basis == "sr4" else (args.basis_pow if args.basis in legacy_basis else 1)
         for kind, type1, type2, col in mapping:
             if kind == 1:
-                epair_cols.extend(range(col, col + basis_columns))
+                sign = np.sign(h_parameters[names[type1]] * h_parameters[names[type2]])
+                if sign == 0.0:
+                    raise SystemExit(f"cannot infer Epair channel sign for {names[type1]}-{names[type2]}")
+                for basis_col in range(col, col + basis_columns):
+                    epair_cols.append(basis_col)
+                    epair_sign_by_col[basis_col] = sign
             elif kind == 2:
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))
@@ -236,6 +259,11 @@ def main() -> None:
             raise SystemExit("energy cutoff excluded every sample")
 
         relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs)
+        if args.unbounded_epair:
+            lower = upper = None
+        else:
+            lower = np.asarray([0.0 if epair_sign_by_col[col] > 0.0 else -np.inf for col in epair_cols])
+            upper = np.asarray([np.inf if epair_sign_by_col[col] > 0.0 else 0.0 for col in epair_cols])
         print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-columns={len(epair_cols)}")
         if fixed:
             print("fixed H gauge: " + ", ".join(f"{list(hvalues)[index]}={value:g}" for index, value in fixed.items()))
@@ -245,7 +273,7 @@ def main() -> None:
         for (ia, ib), value in relaxed.items():
             print(f"  {list(hvalues)[ia]} * {list(hvalues)[ib]} = {value:.8g}")
 
-        h, beta, rmse = fit_mixing(phi[fit_mask], target[fit_mask], h_pairs, epair_cols, h0, args.iterations, fixed)
+        h, beta, rmse = fit_mixing(phi[fit_mask], target[fit_mask], h_pairs, epair_cols, h0, args.iterations, fixed, lower, upper)
         print("final H values:")
         for name, value in zip(hvalues, h, strict=True):
             print(f"  {name} = {value:.10g}")
