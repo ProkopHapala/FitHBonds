@@ -233,6 +233,18 @@ def setLinearEpairCutoff(rc):
     """Set cutoff distance Rc for linear epair basis functions."""
     lib.setLinearEpairCutoff(rc)
 
+# void setLinearEpairSR(int sr, double r0, double rc, int sr4m, int sr4n)
+lib.setLinearEpairSR.argtypes = [c_int, c_double, c_double, c_int, c_int]
+lib.setLinearEpairSR.restype = None
+def setLinearEpairSR(sr, r0, rc, sr4m=2, sr4n=2):
+    """Select compact FireCore PN SR1..SR9 as a linear Epair basis.
+
+    SR4 exposes two fitted amplitudes with powers ``sr4m`` and ``sr4n``;
+    the other shapes expose one amplitude.  ``r0`` is their radial scale or
+    peak position and ``rc`` is the smooth cutoff where applicable.
+    """
+    lib.setLinearEpairSR(sr, r0, rc, sr4m, sr4n)
+
 # double buildNormalEqs_Epair(int npar, double* ATWA, double* ATWb)
 lib.buildNormalEqs_Epair.argtypes = [c_int, c_double_p, c_double_p]
 lib.buildNormalEqs_Epair.restype = c_double

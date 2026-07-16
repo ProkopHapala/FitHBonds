@@ -152,9 +152,12 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
     parser.add_argument("--lepairs", type=float, default=1.0)
     parser.add_argument("--k-morse", type=float, default=1.7)
-    parser.add_argument("--basis", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "sr9"), default="sr2")
     parser.add_argument("--basis-pow", type=int, default=2)
+    parser.add_argument("--r0", type=float, default=1.0, help="radial scale/peak position for SR bases")
     parser.add_argument("--cutoff", type=float, default=5.0)
+    parser.add_argument("--sr4-m", type=int, default=2)
+    parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--atom-types", type=Path, default=FIT_DIR / "data" / "AtomTypes.dat")
@@ -196,17 +199,22 @@ def main() -> None:
         fit.loadDOFSelection(str(dofs))
         fit.setGlobalParams(kMorse=args.k_morse, Lepairs=args.lepairs)
         nsamples = fit.loadXYZ(str(joined), bAddEpairs=True, bOutXYZ=False)
-        fit.setEpairBasis(args.basis, args.basis_pow)
-        fit.setLinearEpairCutoff(args.cutoff)
+        legacy_basis = {"poly-exp": 1, "poly-gaussian": 2, "smoothstep": 3}
+        if args.basis in legacy_basis:
+            fit.setEpairBasis(legacy_basis[args.basis], args.basis_pow)
+            fit.setLinearEpairCutoff(args.cutoff)
+        else:
+            fit.setLinearEpairSR(int(args.basis[2:]), args.r0, args.cutoff, args.sr4_m, args.sr4_n)
 
         npar = fit.getNLinearCols()
         mapping = fit.getLinearFitsMapping()
         h_pairs: list[tuple[int, int, int]] = []
         epair_cols: list[int] = []
         missing_h_types: set[int] = set()
+        basis_columns = 2 if args.basis == "sr4" else (args.basis_pow if args.basis in legacy_basis else 1)
         for kind, type1, type2, col in mapping:
             if kind == 1:
-                epair_cols.extend(range(col, col + args.basis_pow))
+                epair_cols.extend(range(col, col + basis_columns))
             elif kind == 2:
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))

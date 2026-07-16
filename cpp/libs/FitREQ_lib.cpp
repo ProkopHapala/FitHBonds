@@ -210,6 +210,17 @@ void setLinearEpairCutoff(double rc){
     W.linearEpairCutoff = rc;
 }
 
+/// @brief Select a FireCore PN SR1..SR9 shape as a linear Epair basis.
+/// SR4 has two fitted amplitudes; every other shape has one.
+void setLinearEpairSR(int sr, double r0, double rc, int sr4m, int sr4n){
+    if((sr<1)||(sr>9)){ printf("ERROR setLinearEpairSR(): sr=%i (expected 1..9)\n",sr); abort(); }
+    W.epairBasisType=100+sr;
+    W.linearEpairR0=r0;
+    W.linearEpairCutoff=rc;
+    W.linearSR4m=sr4m;
+    W.linearSR4n=sr4n;
+}
+
 /// @brief Generic streamed normal equations using selected epair basis; returns sumWB2
 double buildNormalEqs_Epair(int npar, double* ATWA, double* ATWb){
     W.buildPairFits();

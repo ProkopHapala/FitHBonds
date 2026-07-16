@@ -333,6 +333,9 @@ class FitREQ { public:
     double kMorse            = 1.8;
     double Lepairs           = 1.0;
     double linearEpairCutoff = 3.0;   ///< Rc: cutoff radius for polynomial basis. Beyond Rc, φ=0 (compact support).
+    double linearEpairR0     = 1.0;   ///< radial scale/peak position for the FireCore SR1-SR9 linear shapes
+    int    linearSR4m        = 2;     ///< SR4 compact polynomial order for the central component
+    int    linearSR4n        = 2;     ///< SR4 compact polynomial order for the peaked component
     int epairBasisType = 1;  ///< Sign selects basis class: >0 = linear polynomial (1=polyExp, 2=polyGauss, 3=smoothstep), <0 = nonlinear width-dependent (-1=gauss, -2=exp, -3=fcLorentz)
     int epairBasisPow  = 2;  ///< Linear: number of basis functions (powers 2..npow+1). Nonlinear: unused (single function).
     int epairPowScheme = 0;  ///< Power iteration: 0=sequential (fp*=f → 2,3,4,5...), 1=doubling (fp*=fp → 2,4,8,16...)
@@ -1224,7 +1227,10 @@ struct Basis_EpairFcLorentz{
 };
 
 /// @brief Return number of epair basis functions per type pair. Linear: npow (powers 2..npow+1). Nonlinear: 1 (single function).
-int getNEpair()const{ return (epairBasisType > 0) ? epairBasisPow : 1; }
+int getNEpair()const{
+    if((epairBasisType>=101)&&(epairBasisType<=109)) return (epairBasisType==104) ? 2 : 1;
+    return (epairBasisType > 0) ? epairBasisPow : 1;
+}
 /// @brief True if current epairBasisType is a linear (polynomial) basis that can be linearly fitted.
 bool isLinearEpairBasis()const{ return epairBasisType > 0; }
 
@@ -2185,6 +2191,84 @@ static double evalExampleDerivs_LJQH2_corr( int i0, int ni, int j0, int nj, int*
 /// @param dEdcoef output: linear → dE/dc_p = φ_p; nonlinear → [0]=dE/dw, [3]=dE/dH
 /// @return E_epair contribution to pair energy
 inline double getEpairSR( double r, const double* coefs, double H, double* dEdcoef )const{
+    // FireCore PN SR1-SR9 shapes used as a *linear* amplitude basis.  Codes
+    // 101..109 deliberately avoid collision with the legacy polynomial modes
+    // 1..3 and nonlinear GUI modes -1..-3.  SR4 has two independent linear
+    // amplitudes, matching getSR4_PN().
+    if((epairBasisType>=101)&&(epairBasisType<=109)){
+        const int sr=epairBasisType-100;
+        const double r0=linearEpairR0;
+        const double rc=linearEpairCutoff;
+        if((r0<=0.0)||(rc<=0.0)){ printf("ERROR getEpairSR: positive R0 and cutoff required for SR%i\n",sr); abort(); }
+        if(((sr==5)||(sr==6)||(sr==8))&&(r0>=rc)){ printf("ERROR getEpairSR: SR%i requires R0 < cutoff\n",sr); abort(); }
+        const int n=getNEpair();
+        for(int p=0;p<n;p++) dEdcoef[p]=0.0;
+        if(r>=rc) return 0.0;
+        const double u=r/rc;
+        const double smooth=1.0-3.0*u*u+2.0*u*u*u;
+        double phi=0.0;
+        switch(sr){
+            case 1: { phi=exp(-r/r0)*smooth; } break;
+            case 2: { const double x=r/r0; phi=exp(-x*x)*smooth; } break;
+            case 3: { const double x=r/r0; phi=smooth/cosh(x); } break;
+            case 4: {
+                const double v=1.0-u*u;
+                dEdcoef[0]=pow(v,linearSR4m);
+                dEdcoef[1]=pow(u,linearSR4n)*dEdcoef[0];
+                return coefs[0]*dEdcoef[0]+coefs[1]*dEdcoef[1];
+            }
+            case 5: {
+                const double a=r0/rc;
+                const double f1=(1.0-u)*(1.0-u);
+                const double f2=16.0*u*u*f1;
+                const double cross=1.0/(40.0*sqrt(5.0)-87.0);
+                double norm=1.0;
+                if(a<cross){ norm=1.0-a; }
+                else{
+                    const double umax=0.25+sqrt(6.0*a*a-2.0*a)/(8.0*a);
+                    const double vmax=1.0-umax;
+                    norm=vmax*vmax*(1.0-a+16.0*a*umax*umax);
+                }
+                phi=((1.0-a)*f1+a*f2)/norm;
+            } break;
+            case 6: {
+                double t;
+                if(r<r0) t=1.0-r/r0;
+                else      t=(r-r0)/(rc-r0);
+                const double t2=t*t;
+                phi=1.0-10.0*t*t2+15.0*t2*t2-6.0*t2*t2*t;
+            } break;
+            case 7: {
+                const double s=1.0-3.0*u*u+2.0*u*u*u;
+                phi=s/(1.0+(r/r0)*(r/r0));
+            } break;
+            case 8: {
+                const double a=r0/rc;
+                const double du=u-a;
+                const double pr=1.0-du*du;
+                const double dr=1.0-u;
+                const double unorm=pr*pr*dr*dr;
+                const double cross=sqrt(2.0)-1.0;
+                double norm;
+                if(a<cross){ const double a2=a*a; norm=(1.0-a2)*(1.0-a2); }
+                else{
+                    const double umax=(1.0+2.0*a-sqrt(a*a-2.0*a+4.0))/3.0;
+                    const double dumax=umax-a;
+                    const double pmax=1.0-dumax*dumax;
+                    const double dmax=1.0-umax;
+                    norm=pmax*pmax*dmax*dmax;
+                }
+                phi=unorm/norm;
+            } break;
+            case 9: {
+                const double x=r/r0;
+                const double s=1.0-3.0*u*u+2.0*u*u*u;
+                phi=s/cosh(x);
+            } break;
+        }
+        dEdcoef[0]=phi;
+        return coefs[0]*phi;
+    }
     if( epairBasisType > 0 ) {
         // --- Linear polynomial basis: shared iterative scheme ---
         const int npow = epairBasisPow;
