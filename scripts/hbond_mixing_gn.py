@@ -19,9 +19,7 @@ from scipy.optimize import lsq_linear
 
 
 EV_TO_KCAL = 23.060547831
-ROOT = Path(__file__).resolve().parents[5]
-FIT_DIR = ROOT / "FIT"
-REPO_DIR = Path(__file__).resolve().parents[2]
+REPO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_DIR))
 
 from pyBall import FitREQ as fit  # noqa: E402
@@ -161,7 +159,7 @@ def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int
 
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--section", action="append", required=True, help="FIT/10-refs/xyz section stem; may be repeated")
+    parser.add_argument("--section", action="append", required=True, help="input XYZ section stem; may be repeated")
     parser.add_argument("--h", action="append", required=True, metavar="TYPE=VALUE", help="initial signed H value; may be repeated")
     parser.add_argument("--fix-h", action="append", metavar="TYPE=VALUE", help="hold an H coefficient fixed to remove mixing-rule scale degeneracy")
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
@@ -177,8 +175,9 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--epair-only", action="store_true", help="omit Hcorr and fit only the linear Epair channels")
     parser.add_argument("--unbounded-epair", action="store_true", help="allow Epair coefficients of either sign (diagnostic only)")
     parser.add_argument("--iterations", type=int, default=20)
-    parser.add_argument("--atom-types", type=Path, default=FIT_DIR / "data" / "AtomTypes.dat")
-    parser.add_argument("--element-types", type=Path, default=FIT_DIR / "data" / "ElementTypes.dat")
+    parser.add_argument("--input-dir", type=Path, default=REPO_DIR / "inputs")
+    parser.add_argument("--atom-types", type=Path, default=REPO_DIR / "data" / "hbond" / "AtomTypes.dat")
+    parser.add_argument("--element-types", type=Path, default=REPO_DIR / "data" / "hbond" / "ElementTypes.dat")
     parser.add_argument("--output", type=Path, help="optional NPZ result file")
     return parser.parse_args()
 
@@ -187,7 +186,7 @@ def main() -> None:
     args = arguments()
     hvalues = parse_h_values(args.h)
     fixed_values = parse_h_values(args.fix_h) if args.fix_h else {}
-    xyz_paths = [FIT_DIR / "10-refs" / "xyz" / f"{section}.xyz" for section in args.section]
+    xyz_paths = [args.input_dir / f"{section}.xyz" for section in args.section]
     missing = [str(path) for path in xyz_paths if not path.is_file()]
     if missing:
         raise SystemExit("missing XYZ scans:\n" + "\n".join(missing))

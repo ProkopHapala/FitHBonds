@@ -84,6 +84,7 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         "--h-kind", str(args.h_kind),
         "--energy-cut", str(args.energy_cut),
         "--iterations", str(args.iterations),
+        "--input-dir", str(args.input_dir),
         "--atom-types", str(args.atom_types),
         "--element-types", str(args.element_types),
         "--output", str(temporary),
@@ -129,6 +130,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--atom-types", type=Path, required=True)
     parser.add_argument("--element-types", type=Path, required=True)
+    parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--unbounded-epair", action="store_true")
     parser.add_argument("--epair-only", action="store_true")
