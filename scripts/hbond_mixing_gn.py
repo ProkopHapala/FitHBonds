@@ -16,9 +16,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import lsq_linear
-
-
 EV_TO_KCAL = 23.060547831
 REPO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_DIR))
@@ -107,28 +104,23 @@ def scan_metadata(paths: list[Path], sections: list[str]) -> tuple[np.ndarray, n
     return np.asarray(names), np.asarray(angles), np.asarray(distances)
 
 
-def solve_epair(B: np.ndarray, target: np.ndarray, lower: np.ndarray | None, upper: np.ndarray | None) -> np.ndarray:
-    if B.shape[1] == 0:
-        return np.zeros(0)
-    if lower is None or upper is None:
-        return np.linalg.lstsq(B, target, rcond=1e-12)[0]
-    scales = np.linalg.norm(B, axis=0)
-    scales[scales == 0.0] = 1.0
-    result = lsq_linear(B / scales, target, bounds=(lower * scales, upper * scales), tol=1e-10)
-    return result.x / scales
-
-
-def h_model_and_jacobian(phi_h: np.ndarray, h_pairs: list[tuple[int, int, int]], h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    model = np.zeros(phi_h.shape[0])
-    jac = np.zeros((phi_h.shape[0], h.size))
+def factorized_model_and_jacobian(phi: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_terms: list[tuple[int, int, int]], h: np.ndarray, epair: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate Hcorr and Epair products with their joint Gauss-Newton Jacobian."""
+    model = np.zeros(phi.shape[0])
+    jac = np.zeros((phi.shape[0], h.size + epair.size))
     for col, ia, ib in h_pairs:
-        feature = phi_h[:, col]
+        feature = phi[:, col]
         model += h[ia] * h[ib] * feature
         if ia == ib:
             jac[:, ia] += 2.0 * h[ia] * feature
         else:
             jac[:, ia] += h[ib] * feature
             jac[:, ib] += h[ia] * feature
+    for col, ie, ia in epair_terms:
+        feature = phi[:, col]
+        model += epair[ie] * h[ia] * feature
+        jac[:, ia] += epair[ie] * feature
+        jac[:, h.size + ie] += h[ia] * feature
     return model, jac
 
 
@@ -138,40 +130,39 @@ def relaxed_pair_products(phi: np.ndarray, target: np.ndarray, h_pairs: list[tup
     return {(ia, ib): float(coef[col]) for col, ia, ib in h_pairs}
 
 
-def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_cols: list[int], h0: np.ndarray, niter: int, fixed: dict[int, float], lower: np.ndarray | None, upper: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, float]:
+def fit_factorized(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_terms: list[tuple[int, int, int]], h0: np.ndarray, epair0: np.ndarray, niter: int, fixed: dict[int, float], epair_only: bool) -> tuple[np.ndarray, np.ndarray, float]:
     h = h0.copy()
-    signs = np.sign(h)
-    if np.any(signs == 0.0):
+    epair = epair0.copy()
+    hsigns = np.sign(h)
+    esigns = np.sign(epair)
+    if np.any(hsigns == 0.0) or np.any(esigns == 0.0):
         raise ValueError("initial H values must be nonzero so their physical signs are defined")
-    B = phi[:, epair_cols]
-    free = np.asarray([index for index in range(h.size) if index not in fixed], dtype=int)
+    free_h = [] if epair_only else [index for index in range(h.size) if index not in fixed]
+    free = np.asarray(free_h + [h.size + index for index in range(epair.size)], dtype=int)
 
     for iteration in range(niter):
-        hcorr, jac = h_model_and_jacobian(phi, h_pairs, h)
-        beta = solve_epair(B, target - hcorr, lower, upper)
-        residual = target - hcorr - B @ beta
+        model, jac = factorized_model_and_jacobian(phi, h_pairs, epair_terms, h, epair)
+        residual = target - model
         rmse = float(np.sqrt(np.mean(residual * residual)))
 
-        # This simultaneous solve is Gauss-Newton for H and Epair coefficients.
-        # Re-solving beta after each accepted H step implements variable projection.
-        step = np.zeros(h.size)
+        step = np.zeros(h.size + epair.size)
         if free.size:
-            step[free] = np.linalg.lstsq(np.column_stack((jac[:, free], B)), residual, rcond=1e-12)[0][:free.size]
+            step[free] = np.linalg.lstsq(jac[:, free], residual, rcond=1e-12)[0]
         accepted = False
         scale = 1.0
         for _ in range(16):
-            trial = h + scale * step
+            trial_h = h + scale * step[:h.size]
+            trial_epair = epair + scale * step[h.size:]
             for index, value in fixed.items():
-                trial[index] = value
-            if np.any(trial * signs <= 0.0):
+                trial_h[index] = value
+            if np.any(trial_h * hsigns <= 0.0) or np.any(trial_epair * esigns <= 0.0):
                 scale *= 0.5
                 continue
-            trial_hcorr, _ = h_model_and_jacobian(phi, h_pairs, trial)
-            trial_beta = solve_epair(B, target - trial_hcorr, lower, upper)
-            trial_residual = target - trial_hcorr - B @ trial_beta
+            trial_model, _ = factorized_model_and_jacobian(phi, h_pairs, epair_terms, trial_h, trial_epair)
+            trial_residual = target - trial_model
             trial_rmse = float(np.sqrt(np.mean(trial_residual * trial_residual)))
             if trial_rmse < rmse:
-                h, beta, rmse = trial, trial_beta, trial_rmse
+                h, epair, rmse = trial_h, trial_epair, trial_rmse
                 accepted = True
                 break
             scale *= 0.5
@@ -179,10 +170,9 @@ def fit_mixing(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int
         if not accepted or np.linalg.norm(scale * step) < 1e-10:
             break
 
-    hcorr, _ = h_model_and_jacobian(phi, h_pairs, h)
-    beta = solve_epair(B, target - hcorr, lower, upper)
-    residual = target - hcorr - B @ beta
-    return h, beta, float(np.sqrt(np.mean(residual * residual)))
+    model, _ = factorized_model_and_jacobian(phi, h_pairs, epair_terms, h, epair)
+    residual = target - model
+    return h, epair, float(np.sqrt(np.mean(residual * residual)))
 
 
 def arguments() -> argparse.Namespace:
@@ -200,8 +190,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
-    parser.add_argument("--epair-only", action="store_true", help="omit Hcorr and fit only the linear Epair channels")
-    parser.add_argument("--unbounded-epair", action="store_true", help="allow Epair coefficients of either sign (diagnostic only)")
+    parser.add_argument("--epair-only", action="store_true", help="omit Hcorr and hold the supplied atomic H values fixed")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--input-dir", type=Path, default=REPO_DIR / "inputs")
     parser.add_argument("--atom-types", type=Path, default=REPO_DIR / "data" / "hbond" / "AtomTypes.dat")
@@ -257,26 +246,34 @@ def main() -> None:
         npar = fit.getNLinearCols()
         mapping = fit.getLinearFitsMapping()
         h_pairs: list[tuple[int, int, int]] = []
-        epair_cols: list[int] = []
-        epair_sign_by_col: dict[int, float] = {}
+        epair_terms: list[tuple[int, int, int]] = []
         epair_label_by_col: dict[int, tuple[str, str, int]] = {}
+        epair_factor_index: dict[tuple[str, int], int] = {}
+        epair_factor_labels: list[tuple[str, int]] = []
         missing_h_types: set[int] = set()
         basis_columns = 2 if args.basis == "sr4" else (args.basis_pow if args.basis in legacy_basis else 1)
         for kind, type1, type2, col in mapping:
             if kind == 1:
-                sign = np.sign(h_parameters[names[type1]] * h_parameters[names[type2]])
-                if sign == 0.0:
-                    raise SystemExit(f"cannot infer Epair channel sign for {names[type1]}-{names[type2]}")
+                epair_type = names[type1]
+                host_type = names[type2]
+                parent_type = epair_type[2:] if epair_type.startswith("E_") else ""
+                if parent_type not in hvalues:
+                    raise SystemExit(f"cannot map Epair type {epair_type} to an active atomic H value")
+                if type2 not in h_indices:
+                    raise SystemExit(f"Epair host type {host_type} is missing from --h")
                 for basis_col in range(col, col + basis_columns):
-                    epair_cols.append(basis_col)
-                    epair_sign_by_col[basis_col] = sign
-                    epair_label_by_col[basis_col] = (names[type1], names[type2], basis_col - col)
+                    basis_term = basis_col - col
+                    factor_key = (epair_type, basis_term)
+                    if factor_key not in epair_factor_index:
+                        epair_factor_index[factor_key] = len(epair_factor_labels)
+                        epair_factor_labels.append(factor_key)
+                    epair_terms.append((basis_col, epair_factor_index[factor_key], h_indices[type2]))
+                    epair_label_by_col[basis_col] = (epair_type, host_type, basis_term)
             elif kind == 2 and not args.epair_only:
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))
                 else:
                     missing_h_types.update((type1, type2))
-        epair_cols = sorted(set(epair_cols))
         if missing_h_types:
             missing_names = ", ".join(names[index] for index in sorted(missing_h_types) if index not in h_indices)
             raise SystemExit(f"--h must include every active Hcorr type; missing: {missing_names}")
@@ -292,14 +289,10 @@ def main() -> None:
             raise SystemExit("energy cutoff excluded every sample")
 
         relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs) if h_pairs else {}
-        if args.unbounded_epair:
-            lower = upper = None
-        else:
-            lower = np.asarray([0.0 if epair_sign_by_col[col] > 0.0 else -np.inf for col in epair_cols])
-            upper = np.asarray([np.inf if epair_sign_by_col[col] > 0.0 else 0.0 for col in epair_cols])
-        print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-columns={len(epair_cols)}")
+        epair0 = np.asarray([h_parameters[name] for name, _ in epair_factor_labels])
+        print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-factors={len(epair0)}")
         if args.epair_only:
-            print("mode: Epair-only (Hcorr omitted)")
+            print("mode: Epair-only (Hcorr omitted; supplied atomic H values fixed)")
         elif fixed:
             print("fixed H gauge: " + ", ".join(f"{list(hvalues)[index]}={value:g}" for index, value in fixed.items()))
         else:
@@ -308,31 +301,32 @@ def main() -> None:
         for (ia, ib), value in relaxed.items():
             print(f"  {list(hvalues)[ia]} * {list(hvalues)[ib]} = {value:.8g}")
 
-        if args.epair_only:
-            h = h0
-            beta = solve_epair(phi[fit_mask][:, epair_cols], target[fit_mask], lower, upper)
-            residual = target[fit_mask] - phi[fit_mask][:, epair_cols] @ beta
-            rmse = float(np.sqrt(np.mean(residual * residual)))
-        else:
-            h, beta, rmse = fit_mixing(phi[fit_mask], target[fit_mask], h_pairs, epair_cols, h0, args.iterations, fixed, lower, upper)
+        h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
         if not args.epair_only:
             print("final H values:")
             for name, value in zip(hvalues, h, strict=True):
                 print(f"  {name} = {value:.10g}")
+        print("final Epair factors:")
+        for (name, basis_term), value in zip(epair_factor_labels, epair, strict=True):
+            suffix = "" if basis_columns == 1 else f"[{basis_term}]"
+            print(f"  {name}{suffix} = {value:.10g}")
         print(f"final fit RMSE: {rmse * EV_TO_KCAL:.6f} kcal/mol")
 
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            hcorr, _ = h_model_and_jacobian(phi, h_pairs, h)
-            model = base + hcorr + phi[:, epair_cols] @ beta
+            correction, _ = factorized_model_and_jacobian(phi, h_pairs, epair_terms, h, epair)
+            model = base + correction
+            epair_columns = np.asarray([col for col, _, _ in epair_terms])
+            epair_coefficients = np.asarray([epair[ie] * h[ia] for _, ie, ia in epair_terms])
             np.savez_compressed(args.output, section=np.asarray(args.section), h_names=np.asarray(list(hvalues)), h_values=h,
-                                epair_columns=np.asarray(epair_cols), epair_coefficients=beta, reference=refs, baseline=base,
+                                epair_names=np.asarray([name for name, _ in epair_factor_labels]), epair_values=epair,
+                                epair_columns=epair_columns, epair_coefficients=epair_coefficients, reference=refs, baseline=base,
                                 model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
                                 sample_section=sample_section, sample_angle=sample_angle, sample_distance=sample_distance,
                                 basis=args.basis, lepairs=args.lepairs, r0=args.r0, cutoff=args.cutoff,
-                                epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_cols]),
-                                host_type=np.asarray([epair_label_by_col[col][1] for col in epair_cols]),
-                                basis_term=np.asarray([epair_label_by_col[col][2] for col in epair_cols]))
+                                epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_columns]),
+                                host_type=np.asarray([epair_label_by_col[col][1] for col in epair_columns]),
+                                basis_term=np.asarray([epair_label_by_col[col][2] for col in epair_columns]))
             print(f"wrote {args.output}")
     finally:
         fit.clearSamples()

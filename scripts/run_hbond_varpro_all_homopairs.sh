@@ -8,7 +8,7 @@ repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 runner="$repo_dir/scripts/run_hbond_varpro_scan.sh"
 workers="${workers:-16}"
 task="${task:-all}"
-task_label="${task_label:-v2}"
+task_label="${task_label:-v3}"
 log_dir="$repo_dir/work/batch_logs"
 log_file="$log_dir/all-homopairs-${task_label}.log"
 

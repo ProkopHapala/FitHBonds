@@ -20,8 +20,10 @@ energy_cut="${energy_cut:-5.0}"
 minimum_window="${minimum_window:-1.0}"
 workers="${workers:-2}"
 epair_only="${epair_only:-0}"
-task_label="${task_label:-v2}"
-outdir="${outdir:-$repo_dir/work/hbond_varpro/$sysname}"
+task_label="${task_label:-v3}"
+if [ -z "${outdir:-}" ]; then
+    outdir="$repo_dir/work/hbond_varpro/$sysname"
+fi
 task="${task:-all}"
 best_n="${best_n:-24}"
 

@@ -103,8 +103,6 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         command.extend(("--h", hvalue))
     for fixed in args.fix_h:
         command.extend(("--fix-h", fixed))
-    if args.unbounded_epair:
-        command.append("--unbounded-epair")
     if args.epair_only:
         command.append("--epair-only")
 
@@ -141,7 +139,6 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--element-types", type=Path, required=True)
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--unbounded-epair", action="store_true")
     parser.add_argument("--epair-only", action="store_true")
     parser.add_argument("--force", action="store_true")
     return parser.parse_args()

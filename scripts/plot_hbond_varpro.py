@@ -68,30 +68,56 @@ def support_mask(section: str, angle: np.ndarray, distance: np.ndarray, gx: np.n
     return inside & valid[ia, ir]
 
 
-def read_sites(input_dir: Path, section: str) -> list[tuple[float, float, str]]:
-    path = input_dir / f"{section}.xyz"
+def project_site(section: str, position: np.ndarray) -> tuple[float, float]:
+    return float(position[0]), float(position[2] if section.endswith("-y") else position[1])
+
+
+def read_sites(input_dir: Path, section: str, lepairs: float) -> list[tuple[float, float, str, bool]]:
+    path = input_dir / f"{section}.xyz_epairs.xyz"
+    if not path.exists():
+        path = input_dir / f"{section}.xyz"
     try:
         with path.open() as handle:
             natoms = int(handle.readline().split()[0])
             comment = handle.readline()
             n0 = int(re.search(r"\bn0\s+(\d+)", comment).group(1))
-            sites = []
+            atoms = []
             for index in range(natoms):
                 fields = handle.readline().split()
                 if index < n0:
-                    sites.append((float(fields[1]), float(fields[3] if section.endswith("-y") else fields[2]), fields[0]))
+                    atoms.append((fields[0], np.asarray([float(fields[1]), float(fields[2]), float(fields[3])])))
+
+            core = [(name, position) for name, position in atoms if not name.startswith("E_")]
+            sites = [(x, y, name, False) for name, position in core for x, y in [project_site(section, position)]]
+            for name, position in atoms:
+                if not name.startswith("E_"):
+                    continue
+                parent = name[2:]
+                hosts = [host for host_name, host in core if host_name == parent]
+                if not hosts:
+                    continue
+                host = min(hosts, key=lambda candidate: np.linalg.norm(position - candidate))
+                direction = position - host
+                length = np.linalg.norm(direction)
+                if length <= np.finfo(float).tiny:
+                    continue
+                x, y = project_site(section, host + lepairs * direction / length)
+                sites.append((x, y, name, True))
             return sites
     except (OSError, ValueError, AttributeError):
         return []
 
 
-def overlay_sites(axis: plt.Axes, input_dir: Path, section: str) -> None:
-    for x, y, label in read_sites(input_dir, section):
-        axis.scatter(x, y, s=24, c="black", edgecolors="white", linewidths=0.4, zorder=5)
-        axis.text(x + 0.05, y + 0.05, label, fontsize=7, color="black", zorder=6)
+def overlay_sites(axis: plt.Axes, input_dir: Path, section: str, lepairs: float) -> None:
+    for x, y, label, is_epair in read_sites(input_dir, section, lepairs):
+        if not (0.0 <= x <= 5.0 and -5.0 <= y <= 5.0):
+            continue
+        color = "tab:green" if is_epair else "black"
+        axis.scatter(x, y, s=24, c=color, edgecolors="white", linewidths=0.4, zorder=5, clip_on=True)
+        axis.text(x + 0.05, y + 0.05, label, fontsize=7, color=color, zorder=6, clip_on=True)
 
 
-def plot_map(axis: plt.Axes, section: str, angle: np.ndarray, distance: np.ndarray, values: np.ndarray, input_dir: Path, vmin: float, vmax: float, cmap: str):
+def plot_map(axis: plt.Axes, section: str, angle: np.ndarray, distance: np.ndarray, values: np.ndarray, input_dir: Path, lepairs: float, vmin: float, vmax: float, cmap: str):
     x, y = map_coordinates(section, angle, distance)
     gx, gy = np.meshgrid(np.linspace(0.0, 5.0, 220), np.linspace(-5.0, 5.0, 220))
     grid = griddata(np.column_stack((x, y)), values, (gx, gy), method="linear")
@@ -99,7 +125,7 @@ def plot_map(axis: plt.Axes, section: str, angle: np.ndarray, distance: np.ndarr
     palette = plt.get_cmap(cmap).copy()
     palette.set_bad("white")
     image = axis.pcolormesh(gx, gy, grid, shading="auto", cmap=palette, vmin=vmin, vmax=vmax)
-    overlay_sites(axis, input_dir, section)
+    overlay_sites(axis, input_dir, section, lepairs)
     axis.set(xlim=(0, 5), ylim=(-5, 5), aspect="equal", xlabel="X (Ang)", ylabel="Z (Ang)" if section.endswith("-y") else "Y (Ang)")
     return image
 
@@ -200,9 +226,9 @@ def plot_result(path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: fl
         axes[row, 0].set(xlabel="angle (deg)", ylabel="rmin (Ang)", title=f"{name} | rmin", xlim=(-90,90), ylim=(1.4,5.0)); axes[row, 0].set_box_aspect(2); axes[row, 0].grid(alpha=.2)
         axes[row, 1].plot(refline[:,0], refline[:,2], "-o", ms=2, color="black", label="DFT"); axes[row, 1].plot(modline[:,0], modline[:,2], "-o", ms=2, color="tab:red", label="model")
         axes[row, 1].set(xlabel="angle (deg)", ylabel="emin (kcal/mol)", title=f"{name} | emin", xlim=(-90,90)); axes[row, 1].set_box_aspect(2); axes[row, 1].grid(alpha=.2); axes[row,1].legend(frameon=False,fontsize=7)
-        energy_image = plot_map(axes[row,2], name, a, d, reference[mask], input_dir, vmin, vmax, cmap); axes[row,2].set_title(f"{name} | DFT")
-        energy_image = plot_map(axes[row,3], name, a, d, model[mask], input_dir, vmin, vmax, cmap); axes[row,3].set_title(f"{name} | model")
-        difference_image = plot_map(axes[row,4], name, a, d, diff[mask], input_dir, vmin, vmax, cmap); axes[row,4].set_title(f"{name} | model - DFT")
+        energy_image = plot_map(axes[row,2], name, a, d, reference[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,2].set_title(f"{name} | DFT")
+        energy_image = plot_map(axes[row,3], name, a, d, model[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,3].set_title(f"{name} | model")
+        difference_image = plot_map(axes[row,4], name, a, d, diff[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,4].set_title(f"{name} | model - DFT")
     fig.colorbar(energy_image, ax=axes[1:,2:], shrink=.7, label="energy / model - DFT (kcal/mol)")
     fig.suptitle(f"L={lepairs:.2f}  {basis}  R0={r0:.2f}  SRcut={cutoff:.2f}")
     outdir.mkdir(parents=True, exist_ok=True); fig.savefig(outdir / f"{path.stem}-{suffix}.png", dpi=160); plt.close(fig)
