@@ -10,6 +10,7 @@ input; it does not alter the GUI or its legacy parameter layout.
 from __future__ import annotations
 
 import argparse
+import re
 import tempfile
 import sys
 from pathlib import Path
@@ -77,6 +78,33 @@ def join_xyz(paths: list[Path]) -> Path:
             handle.write(b"\n")
     handle.close()
     return Path(handle.name)
+
+
+def scan_metadata(paths: list[Path], sections: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the section and polar coordinates in the same order as loadXYZ."""
+    names: list[str] = []
+    angles: list[float] = []
+    distances: list[float] = []
+    for path, section in zip(paths, sections, strict=True):
+        with path.open() as handle:
+            while True:
+                line = handle.readline()
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                natoms = int(line.split()[0])
+                comment = handle.readline()
+                distance = re.search(r"\bx0\s+([-+0-9.Ee]+)", comment)
+                angle = re.search(r"\b[yz]\s+([-+0-9.Ee]+)", comment)
+                if distance is None or angle is None:
+                    raise RuntimeError(f"cannot parse scan coordinate in {path}: {comment.strip()}")
+                names.append(section)
+                angles.append(float(angle.group(1)))
+                distances.append(float(distance.group(1)))
+                for _ in range(natoms):
+                    handle.readline()
+    return np.asarray(names), np.asarray(angles), np.asarray(distances)
 
 
 def solve_epair(B: np.ndarray, target: np.ndarray, lower: np.ndarray | None, upper: np.ndarray | None) -> np.ndarray:
@@ -209,6 +237,7 @@ def main() -> None:
 
     dofs = make_dof_file(hvalues)
     joined = join_xyz(xyz_paths)
+    sample_section, sample_angle, sample_distance = scan_metadata(xyz_paths, args.section)
     try:
         fit.clearSamples()
         fit.setVerbosity(0, 0, -1, -1, -1, -1)
@@ -216,6 +245,8 @@ def main() -> None:
         fit.loadDOFSelection(str(dofs))
         fit.setGlobalParams(kMorse=args.k_morse, Lepairs=args.lepairs)
         nsamples = fit.loadXYZ(str(joined), bAddEpairs=True, bOutXYZ=False)
+        if nsamples != len(sample_section):
+            raise RuntimeError(f"XYZ metadata/sample mismatch: {len(sample_section)} != {nsamples}")
         legacy_basis = {"poly-exp": 1, "poly-gaussian": 2, "smoothstep": 3}
         if args.basis in legacy_basis:
             fit.setEpairBasis(legacy_basis[args.basis], args.basis_pow)
@@ -228,6 +259,7 @@ def main() -> None:
         h_pairs: list[tuple[int, int, int]] = []
         epair_cols: list[int] = []
         epair_sign_by_col: dict[int, float] = {}
+        epair_label_by_col: dict[int, tuple[str, str, int]] = {}
         missing_h_types: set[int] = set()
         basis_columns = 2 if args.basis == "sr4" else (args.basis_pow if args.basis in legacy_basis else 1)
         for kind, type1, type2, col in mapping:
@@ -238,6 +270,7 @@ def main() -> None:
                 for basis_col in range(col, col + basis_columns):
                     epair_cols.append(basis_col)
                     epair_sign_by_col[basis_col] = sign
+                    epair_label_by_col[basis_col] = (names[type1], names[type2], basis_col - col)
             elif kind == 2 and not args.epair_only:
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))
@@ -294,7 +327,12 @@ def main() -> None:
             model = base + hcorr + phi[:, epair_cols] @ beta
             np.savez_compressed(args.output, section=np.asarray(args.section), h_names=np.asarray(list(hvalues)), h_values=h,
                                 epair_columns=np.asarray(epair_cols), epair_coefficients=beta, reference=refs, baseline=base,
-                                model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object))
+                                model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
+                                sample_section=sample_section, sample_angle=sample_angle, sample_distance=sample_distance,
+                                basis=args.basis, lepairs=args.lepairs, r0=args.r0, cutoff=args.cutoff,
+                                epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_cols]),
+                                host_type=np.asarray([epair_label_by_col[col][1] for col in epair_cols]),
+                                basis_term=np.asarray([epair_label_by_col[col][2] for col in epair_cols]))
             print(f"wrote {args.output}")
     finally:
         fit.clearSamples()

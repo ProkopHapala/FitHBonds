@@ -50,7 +50,7 @@ def task_name(task: Task, label: str) -> str:
 def valid_result(path: Path) -> bool:
     try:
         with np.load(path, allow_pickle=False) as data:
-            return all(name in data.files for name in ("reference", "model", "fit_mask", "h_values"))
+            return all(name in data.files for name in ("reference", "model", "fit_mask", "h_values", "sample_section", "epair_type"))
     except (OSError, ValueError, EOFError, zipfile.BadZipFile):
         return False
 

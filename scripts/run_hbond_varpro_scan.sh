@@ -22,6 +22,8 @@ workers="${workers:-2}"
 epair_only="${epair_only:-0}"
 task_label="${task_label:-v1}"
 outdir="${outdir:-$repo_dir/work/hbond_varpro/$sysname}"
+task="${task:-all}"
+best_n="${best_n:-24}"
 
 system_sections() {
     local mol1 mol2 pattern file
@@ -111,6 +113,7 @@ if [ -z "$gauge_type" ]; then gauge_type="${active_types[0]}"; fi
 mode_args=()
 if [ "$epair_only" = 1 ]; then mode_args+=(--epair-only); fi
 
+if [ "$task" = fit ] || [ "$task" = all ]; then
 for h_scale in $h_scales; do
     h_args=()
     for atom_type in "${active_types[@]}"; do
@@ -134,3 +137,13 @@ for h_scale in $h_scales; do
         --element-types "$hbond_data_dir/ElementTypes.dat" \
         --workers "$workers" "${mode_args[@]}"
 done
+fi
+
+if [ "$task" = plot ] || [ "$task" = all ]; then
+    export MPLCONFIGDIR="${TMPDIR:-/tmp}/matplotlib-hbond-$$"
+    mkdir -p "$MPLCONFIGDIR"
+    trap 'rm -rf "$MPLCONFIGDIR"' EXIT
+    python3 "$repo_dir/scripts/plot_hbond_varpro.py" \
+        --results-dir "$outdir/results" --ranking "$outdir/ranking.dat" \
+        --outdir "$outdir/plots" --input-dir "$inputs_dir" --best-n "$best_n" --workers "$workers"
+fi
