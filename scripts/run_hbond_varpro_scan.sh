@@ -11,6 +11,7 @@ hbond_data_dir="$repo_dir/data/hbond"
 
 sysname="${sysname:-H2O-H2O}"
 k_morse="${k_morse:-1.7}"
+h_kind="${h_kind:-1}"
 h_scales="${h_scales:-0.20}"
 lepairs_values="${lepairs_values:-0.80 1.00 1.20}"
 basis="${basis:-sr1 sr2 sr3 sr4 sr5 sr6 sr7 sr8 sr9}"
@@ -20,6 +21,7 @@ energy_cut="${energy_cut:-5.0}"
 minimum_window="${minimum_window:-1.0}"
 workers="${workers:-2}"
 epair_only="${epair_only:-0}"
+reference_models="${reference_models:-1}"
 task_label="${task_label:-v3}"
 if [ -z "${outdir:-}" ]; then
     outdir="$repo_dir/work/hbond_varpro/$sysname"
@@ -114,6 +116,7 @@ if [ -z "$gauge_type" ]; then gauge_type="${active_types[0]}"; fi
 
 mode_args=()
 if [ "$epair_only" = 1 ]; then mode_args+=(--epair-only); fi
+if [ "$reference_models" = 1 ]; then mode_args+=(--include-hcorr-only --include-baseline); fi
 
 if [ "$task" = fit ] || [ "$task" = all ]; then
 for h_scale in $h_scales; do
@@ -126,6 +129,7 @@ for h_scale in $h_scales; do
         fi
     done
     label="${task_label}__H${h_scale//-/m}"
+    if [ "$h_kind" != 1 ]; then label="${task_label}__HcorrH${h_kind}__H${h_scale//-/m}"; fi
     label="${label//./p}"
     printf '=== %s: H start %s, fixed gauge %s ===\n' "$sysname" "$h_scale" "$gauge_type"
     python3 "$repo_dir/scripts/hbond_varpro_scan.py" \
@@ -133,6 +137,7 @@ for h_scale in $h_scales; do
         --lepairs-values "$lepairs_values" --basis "$basis" \
         --r0-values "$r0_values" --cutoff-values "$cutoff_values" \
         --label "$label" --outdir "$outdir" --k-morse "$k_morse" \
+        --h-kind "$h_kind" \
         --energy-cut "$energy_cut" --minimum-window "$minimum_window" \
         --input-dir "$inputs_dir" \
         --atom-types "$hbond_data_dir/AtomTypes.dat" \

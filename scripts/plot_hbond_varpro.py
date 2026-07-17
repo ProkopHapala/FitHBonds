@@ -52,6 +52,19 @@ def map_coordinates(section: str, angle: np.ndarray, distance: np.ndarray) -> tu
     return x, -transverse if section.endswith("-y") else transverse
 
 
+def short_system_name(path: Path) -> str:
+    """Use a compact label for homopairs while preserving heteropair names."""
+    sysname = path.parent.parent.name
+    molecule1, separator, molecule2 = sysname.partition("-")
+    return molecule1 if separator and molecule1 == molecule2 else sysname
+
+
+def short_section_name(section: str) -> str:
+    """Turn ``molecule-A1_molecule-D1-y`` into ``A1-D1-y``."""
+    match = re.match(r"^[^-]+-(.+)_[^-]+-(.+)$", section)
+    return f"{match.group(1)}-{match.group(2)}" if match else section
+
+
 def support_mask(section: str, angle: np.ndarray, distance: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
     present = {(round(float(a), 6), round(float(r), 6)) for a, r in zip(angle, distance, strict=True)}
     angles = np.unique(angle)
@@ -179,19 +192,26 @@ def sr_terms(basis: str, r: np.ndarray, r0: float, cutoff: float) -> list[np.nda
     raise ValueError(f"unsupported plotted basis {basis}")
 
 
-def plot_result(path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: float, cmap: str, suffix: str) -> None:
+def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: float, cmap: str, suffix: str) -> None:
     with np.load(path, allow_pickle=False) as z:
         reference = z["reference"] * EV_TO_KCAL; model = z["model"] * EV_TO_KCAL; fit_mask = z["fit_mask"].astype(bool)
         if "sample_section" in z.files:
             section = z["sample_section"].astype(str); angle = z["sample_angle"]; distance = z["sample_distance"]
             basis = str(z["basis"].item()); lepairs = float(z["lepairs"]); r0 = float(z["r0"]); cutoff = float(z["cutoff"])
+            h_kind = str(z["h_kind"].item()) if "h_kind" in z.files else "1"
+            model_kind = str(z["model_kind"].item()) if "model_kind" in z.files else "joint"
             coefficient = z["epair_coefficients"]; etype = z["epair_type"].astype(str); host = z["host_type"].astype(str); term = z["basis_term"]
+            h_names = z["h_names"].astype(str); h_values = z["h_values"]
+            epair_names = z["epair_names"].astype(str); epair_values = z["epair_values"]
         else:
             sections = [str(item) for item in z["section"]]
             section, angle, distance = input_metadata(input_dir, sections)
             if len(section) != len(reference): raise RuntimeError(f"legacy result/input sample mismatch for {path.name}")
             basis, lepairs, r0, cutoff = legacy_parameters(path)
+            h_kind = "1"; model_kind = "joint"
             coefficient = np.asarray([]); etype = host = np.asarray([], dtype=str); term = np.asarray([], dtype=int)
+            h_names = np.asarray([], dtype=str); h_values = np.asarray([])
+            epair_names = np.asarray([], dtype=str); epair_values = np.asarray([])
     sections = list(dict.fromkeys(section))
     finite = np.isfinite(reference) & np.isfinite(model)
     emin = float(np.min(reference[finite])); diff = model - reference
@@ -200,10 +220,11 @@ def plot_result(path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: fl
     corr = axes[0, 0]
     corr.scatter(reference[~fit_mask], model[~fit_mask], s=5, color="0.7", alpha=.2, label="excluded")
     corr.scatter(reference[fit_mask], model[fit_mask], s=6, color="tab:blue", alpha=.45, label="fit set")
-    lo, hi = np.nanmin(np.r_[reference, model]), np.nanmax(np.r_[reference, model]); pad=max(.25,.05*(hi-lo)); lo-=pad; hi+=pad
+    lo = min(0.0, float(np.nanmin(np.r_[reference, model])))
+    hi = 100.0
     global_rmse = float(np.sqrt(np.mean(diff[finite] ** 2)))
     fit_rmse = float(np.sqrt(np.mean(diff[fit_mask & finite] ** 2)))
-    corr.plot((lo, hi), (lo, hi), color="0.3"); corr.set(xlim=(lo, hi), ylim=(lo, hi), xlabel="total DFT energy (kcal/mol)", ylabel="total model energy (kcal/mol)", title=f"Prediction | RMSE all={global_rmse:.3f}, fit={fit_rmse:.3f}")
+    corr.plot((lo, hi), (lo, hi), color="0.3"); corr.set(xlim=(lo, hi), ylim=(lo, hi), xlabel="total DFT energy (kcal/mol)", ylabel="total model energy (kcal/mol)", title=f"RMSE all={global_rmse:.3f} kcal/mol\nfit={fit_rmse:.3f} kcal/mol"); corr.set_box_aspect(1)
     corr.legend(frameon=False, fontsize=8)
     function = axes[0, 1]
     if len(coefficient):
@@ -211,35 +232,59 @@ def plot_result(path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: fl
         for pair in sorted(set(zip(etype, host))):
             value = np.zeros_like(r)
             for c, e, h, t in zip(coefficient, etype, host, term, strict=True):
-                if (e, h) == pair: value += c * terms[int(t)]
+                if (e, h) == pair: value += c * EV_TO_KCAL * terms[int(t)]
             function.plot(r, value, label=f"{pair[0]}-{pair[1]}")
         function.axhline(0, color="0.5", lw=.8); function.legend(frameon=False, fontsize=7)
     else:
-        function.text(.5, .5, "Legacy result\nEpair channel metadata unavailable", ha="center", va="center", transform=function.transAxes)
-    function.set(xlabel="Epair-host distance (Ang)", ylabel="pair correction (kcal/mol)", title="Fitted Epair functions"); function.grid(alpha=.2)
-    for axis in axes[0, 2:]: axis.axis("off")
+        function.text(.5, .5, "No Epair correction", ha="center", va="center", transform=function.transAxes)
+    function.set(xlabel="Epair-host distance (Ang)", ylabel="pair correction (kcal/mol)", title="Fitted Epair functions"); function.yaxis.tick_right(); function.yaxis.set_label_position("right"); function.grid(alpha=.2)
+    parameters = axes[0, 3]
+    parameters.axis("off")
+    if model_kind == "baseline":
+        parameter_lines = ["No fitted parameters", "Morse + Coulomb only"]
+    else:
+        parameter_lines = ["Optimized parameters" if model_kind != "epair" else "Fixed parameters", "atomic H [.]" ]
+        parameter_lines.extend(f"  {name:<8s} {value:+.5f}" for name, value in zip(h_names, h_values, strict=True))
+    if len(epair_values):
+        parameter_lines.append("Epair amplitudes [kcal/mol]")
+        if basis == "sr4":
+            for offset in range(0, len(epair_values), 2):
+                parameter_lines.append(f"  {epair_names[offset]}.R {epair_values[offset] * EV_TO_KCAL:+.5f}")
+                parameter_lines.append(f"  {epair_names[offset]}.H {epair_values[offset + 1] * EV_TO_KCAL:+.5f}")
+        else:
+            parameter_lines.extend(f"  {name:<8s} {value * EV_TO_KCAL:+.5f}" for name, value in zip(epair_names, epair_values, strict=True))
+    parameters.text(.02, .98, "\n".join(parameter_lines), va="top", ha="left", fontsize=14, family="monospace", transform=parameters.transAxes)
+    for axis in (axes[0, 2], axes[0, 4]): axis.axis("off")
     energy_image = difference_image = None
     for row, name in enumerate(sections, 1):
         mask = section == name; a, d = angle[mask], distance[mask]
         refline, modline = minline(a, d, reference[mask]), minline(a, d, model[mask])
         axes[row, 0].plot(refline[:,0], refline[:,1], "-o", ms=2, color="black", label="DFT"); axes[row, 0].plot(modline[:,0], modline[:,1], "-o", ms=2, color="tab:red", label="model")
-        axes[row, 0].set(xlabel="angle (deg)", ylabel="rmin (Ang)", title=f"{name} | rmin", xlim=(-90,90), ylim=(1.4,5.0)); axes[row, 0].set_box_aspect(2); axes[row, 0].grid(alpha=.2)
+        label = short_section_name(name)
+        axes[row, 0].set(xlabel="angle (deg)", ylabel="rmin (Ang)", title=f"{label} | rmin", xlim=(-90,90), ylim=(1.4,5.0)); axes[row, 0].set_box_aspect(2); axes[row, 0].grid(alpha=.2)
         axes[row, 1].plot(refline[:,0], refline[:,2], "-o", ms=2, color="black", label="DFT"); axes[row, 1].plot(modline[:,0], modline[:,2], "-o", ms=2, color="tab:red", label="model")
-        axes[row, 1].set(xlabel="angle (deg)", ylabel="emin (kcal/mol)", title=f"{name} | emin", xlim=(-90,90)); axes[row, 1].set_box_aspect(2); axes[row, 1].grid(alpha=.2); axes[row,1].legend(frameon=False,fontsize=7)
-        energy_image = plot_map(axes[row,2], name, a, d, reference[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,2].set_title(f"{name} | DFT")
-        energy_image = plot_map(axes[row,3], name, a, d, model[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,3].set_title(f"{name} | model")
-        difference_image = plot_map(axes[row,4], name, a, d, diff[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,4].set_title(f"{name} | model - DFT")
+        axes[row, 1].set(xlabel="angle (deg)", ylabel="emin (kcal/mol)", title=f"{label} | emin", xlim=(-90,90)); axes[row, 1].set_box_aspect(2); axes[row, 1].grid(alpha=.2); axes[row,1].legend(frameon=False,fontsize=7)
+        energy_image = plot_map(axes[row,2], name, a, d, reference[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,2].set_title(f"{label} | DFT")
+        energy_image = plot_map(axes[row,3], name, a, d, model[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,3].set_title(f"{label} | model")
+        difference_image = plot_map(axes[row,4], name, a, d, diff[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,4].set_title(f"{label} | model - DFT")
     fig.colorbar(energy_image, ax=axes[1:,2:], shrink=.7, label="energy / model - DFT (kcal/mol)")
-    fig.suptitle(f"L={lepairs:.2f}  {basis}  R0={r0:.2f}  SRcut={cutoff:.2f}")
-    outdir.mkdir(parents=True, exist_ok=True); fig.savefig(outdir / f"{path.stem}-{suffix}.png", dpi=160); plt.close(fig)
+    if model_kind == "baseline":
+        title = "Morse + Coulomb baseline"
+    elif model_kind == "hcorr":
+        title = f"Hcorr H{h_kind}"
+    else:
+        mode = "Epair-only" if model_kind == "epair" else f"Hcorr H{h_kind} + Epair"
+        title = f"{mode} {basis.upper()}  LEpairs={lepairs:.2f} Ang  R0={r0:.2f} Ang  SRcut={cutoff:.2f} Ang"
+    fig.suptitle(f"{short_system_name(path)}  {title}")
+    outdir.mkdir(parents=True, exist_ok=True); fig.savefig(outdir / f"rank{rank:03d}__{path.stem}-{suffix}.png", dpi=160); plt.close(fig)
 
 
-def plot_one(path: Path, outdir: Path, input_dir: Path) -> str:
+def plot_one(rank: int, path: Path, outdir: Path, input_dir: Path) -> str:
     with np.load(path, allow_pickle=False) as data:
         emin = float(np.nanmin(data["reference"] * EV_TO_KCAL))
-    plot_result(path, outdir, input_dir, emin, -emin, "bwr", "symmetric")
-    plot_result(path, outdir, input_dir, emin, emin + 2.0, "viridis", "nearmin")
-    return path.name
+    plot_result(rank, path, outdir, input_dir, emin, -emin, "bwr", "symmetric")
+    plot_result(rank, path, outdir, input_dir, emin, emin + 2.0, "viridis", "nearmin")
+    return f"rank{rank:03d} {path.name}"
 
 
 def main() -> None:
@@ -251,16 +296,24 @@ def main() -> None:
     parser.add_argument("--best-n", type=int, default=24)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
-    ranked = []
+    ranked: list[tuple[int, Path]] = []
     for line in args.ranking.read_text().splitlines():
         if line.startswith("#") or not line.strip(): continue
-        ranked.append(args.results_dir / line.split()[-1])
-    files = [path for path in ranked if path.is_file()]
-    if args.best_n >= 0: files = files[:args.best_n]
+        fields = line.split()
+        ranked.append((int(fields[0]), args.results_dir / fields[-1]))
+    files = [(rank, path) for rank, path in ranked if path.is_file()]
+    references = []
+    regular = []
+    for rank, path in files:
+        with np.load(path, allow_pickle=False) as data:
+            kind = str(data["model_kind"].item()) if "model_kind" in data.files else "joint"
+        (references if kind in ("baseline", "hcorr") else regular).append((rank, path))
+    if args.best_n >= 0: regular = regular[:args.best_n]
+    files = regular + references
     workers = max(1, min(args.workers, 4, len(files)))
     print(f"plotting {len(files)} models with {workers} workers", flush=True)
     with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(plot_one, path, args.outdir, args.input_dir) for path in files]
+        futures = [pool.submit(plot_one, rank, path, args.outdir, args.input_dir) for rank, path in files]
         for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
             print(f"plot {index}/{len(files)}: {future.result()}", flush=True)
 

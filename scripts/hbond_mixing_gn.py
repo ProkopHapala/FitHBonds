@@ -183,14 +183,17 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
     parser.add_argument("--lepairs", type=float, default=1.0)
     parser.add_argument("--k-morse", type=float, default=1.7)
-    parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "sr9"), default="sr2")
+    parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "sr9", "hcorr", "baseline"), default="sr2")
     parser.add_argument("--basis-pow", type=int, default=2)
     parser.add_argument("--r0", type=float, default=1.0, help="radial scale/peak position for SR bases")
     parser.add_argument("--cutoff", type=float, default=5.0)
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
     parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
-    parser.add_argument("--epair-only", action="store_true", help="omit Hcorr and hold the supplied atomic H values fixed")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--epair-only", action="store_true", help="omit Hcorr and hold the supplied atomic H values fixed")
+    modes.add_argument("--hcorr-only", action="store_true", help="omit Epair corrections and fit only Hcorr")
+    modes.add_argument("--baseline-only", action="store_true", help="use the unmodified Morse+Coulomb baseline")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--input-dir", type=Path, default=REPO_DIR / "inputs")
     parser.add_argument("--atom-types", type=Path, default=REPO_DIR / "data" / "hbond" / "AtomTypes.dat")
@@ -237,7 +240,9 @@ def main() -> None:
         if nsamples != len(sample_section):
             raise RuntimeError(f"XYZ metadata/sample mismatch: {len(sample_section)} != {nsamples}")
         legacy_basis = {"poly-exp": 1, "poly-gaussian": 2, "smoothstep": 3}
-        if args.basis in legacy_basis:
+        if args.basis in ("hcorr", "baseline"):
+            fit.setLinearEpairSR(1, 1.0, 5.0, args.sr4_m, args.sr4_n)
+        elif args.basis in legacy_basis:
             fit.setEpairBasis(legacy_basis[args.basis], args.basis_pow)
             fit.setLinearEpairCutoff(args.cutoff)
         else:
@@ -253,7 +258,7 @@ def main() -> None:
         missing_h_types: set[int] = set()
         basis_columns = 2 if args.basis == "sr4" else (args.basis_pow if args.basis in legacy_basis else 1)
         for kind, type1, type2, col in mapping:
-            if kind == 1:
+            if kind == 1 and not (args.hcorr_only or args.baseline_only):
                 epair_type = names[type1]
                 host_type = names[type2]
                 parent_type = epair_type[2:] if epair_type.startswith("E_") else ""
@@ -269,7 +274,7 @@ def main() -> None:
                         epair_factor_labels.append(factor_key)
                     epair_terms.append((basis_col, epair_factor_index[factor_key], h_indices[type2]))
                     epair_label_by_col[basis_col] = (epair_type, host_type, basis_term)
-            elif kind == 2 and not args.epair_only:
+            elif kind == 2 and not (args.epair_only or args.baseline_only):
                 if type1 in h_indices and type2 in h_indices:
                     h_pairs.append((col, h_indices[type1], h_indices[type2]))
                 else:
@@ -277,7 +282,7 @@ def main() -> None:
         if missing_h_types:
             missing_names = ", ".join(names[index] for index in sorted(missing_h_types) if index not in h_indices)
             raise SystemExit(f"--h must include every active Hcorr type; missing: {missing_names}")
-        if not h_pairs and not args.epair_only:
+        if not h_pairs and not (args.epair_only or args.baseline_only):
             raise SystemExit("no Hcorr type pairs match --h values")
 
         refs = fit.export_Erefs(n=nsamples)
@@ -291,7 +296,11 @@ def main() -> None:
         relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs) if h_pairs else {}
         epair0 = np.asarray([h_parameters[name] for name, _ in epair_factor_labels])
         print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-factors={len(epair0)}")
-        if args.epair_only:
+        if args.baseline_only:
+            print("mode: baseline-only (unmodified Morse+Coulomb)")
+        elif args.hcorr_only:
+            print("mode: Hcorr-only (Epair corrections omitted)")
+        elif args.epair_only:
             print("mode: Epair-only (Hcorr omitted; supplied atomic H values fixed)")
         elif fixed:
             print("fixed H gauge: " + ", ".join(f"{list(hvalues)[index]}={value:g}" for index, value in fixed.items()))
@@ -301,8 +310,12 @@ def main() -> None:
         for (ia, ib), value in relaxed.items():
             print(f"  {list(hvalues)[ia]} * {list(hvalues)[ib]} = {value:.8g}")
 
-        h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
-        if not args.epair_only:
+        if args.baseline_only:
+            h, epair = h0, epair0
+            rmse = float(np.sqrt(np.mean(target[fit_mask] ** 2)))
+        else:
+            h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
+        if not (args.epair_only or args.baseline_only):
             print("final H values:")
             for name, value in zip(hvalues, h, strict=True):
                 print(f"  {name} = {value:.10g}")
@@ -324,6 +337,8 @@ def main() -> None:
                                 model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
                                 sample_section=sample_section, sample_angle=sample_angle, sample_distance=sample_distance,
                                 basis=args.basis, lepairs=args.lepairs, r0=args.r0, cutoff=args.cutoff,
+                                h_kind=args.h_kind,
+                                model_kind=("baseline" if args.baseline_only else "hcorr" if args.hcorr_only else "epair" if args.epair_only else "joint"),
                                 epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_columns]),
                                 host_type=np.asarray([epair_label_by_col[col][1] for col in epair_columns]),
                                 basis_term=np.asarray([epair_label_by_col[col][2] for col in epair_columns]))

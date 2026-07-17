@@ -103,7 +103,11 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         command.extend(("--h", hvalue))
     for fixed in args.fix_h:
         command.extend(("--fix-h", fixed))
-    if args.epair_only:
+    if task.basis == "baseline":
+        command.append("--baseline-only")
+    elif task.basis == "hcorr":
+        command.append("--hcorr-only")
+    elif args.epair_only:
         command.append("--epair-only")
 
     try:
@@ -140,6 +144,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--epair-only", action="store_true")
+    parser.add_argument("--include-hcorr-only", action="store_true")
+    parser.add_argument("--include-baseline", action="store_true")
     parser.add_argument("--force", action="store_true")
     return parser.parse_args()
 
@@ -153,6 +159,10 @@ def main() -> None:
         for r0 in values(args.r0_values, float)
         for cutoff in values(args.cutoff_values, float)
     ]
+    if args.include_hcorr_only:
+        tasks.append(Task("hcorr", 1.0, 1.0, 5.0))
+    if args.include_baseline:
+        tasks.append(Task("baseline", 1.0, 1.0, 5.0))
     results_dir = args.outdir / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     pending: list[tuple[Task, Path]] = []
