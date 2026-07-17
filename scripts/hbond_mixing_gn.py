@@ -82,7 +82,7 @@ def scan_metadata(paths: list[Path], sections: list[str]) -> tuple[np.ndarray, n
     names: list[str] = []
     angles: list[float] = []
     distances: list[float] = []
-    for path, section in zip(paths, sections, strict=True):
+    for path, section in zip(paths, sections):
         with path.open() as handle:
             while True:
                 line = handle.readline()
@@ -179,11 +179,12 @@ def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--section", action="append", required=True, help="input XYZ section stem; may be repeated")
     parser.add_argument("--h", action="append", required=True, metavar="TYPE=VALUE", help="initial signed H value; may be repeated")
+    parser.add_argument("--epair", action="append", metavar="TYPE[TERM]=VALUE", help="initial signed Epair factor; may be repeated")
     parser.add_argument("--fix-h", action="append", metavar="TYPE=VALUE", help="hold an H coefficient fixed to remove mixing-rule scale degeneracy")
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
     parser.add_argument("--lepairs", type=float, default=1.0)
     parser.add_argument("--k-morse", type=float, default=1.7)
-    parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "sr9", "hcorr", "baseline"), default="sr2")
+    parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "hcorr", "baseline"), default="sr2")
     parser.add_argument("--basis-pow", type=int, default=2)
     parser.add_argument("--r0", type=float, default=1.0, help="radial scale/peak position for SR bases")
     parser.add_argument("--cutoff", type=float, default=5.0)
@@ -205,6 +206,7 @@ def arguments() -> argparse.Namespace:
 def main() -> None:
     args = arguments()
     hvalues = parse_h_values(args.h)
+    epair_start_values = parse_h_values(args.epair) if args.epair else {}
     fixed_values = parse_h_values(args.fix_h) if args.fix_h else {}
     xyz_paths = [args.input_dir / f"{section}.xyz" for section in args.section]
     missing = [str(path) for path in xyz_paths if not path.is_file()]
@@ -294,7 +296,24 @@ def main() -> None:
             raise SystemExit("energy cutoff excluded every sample")
 
         relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs) if h_pairs else {}
-        epair0 = np.asarray([h_parameters[name] for name, _ in epair_factor_labels])
+        epair0_values: list[float] = []
+        used_epair_starts: set[str] = set()
+        for name, basis_term in epair_factor_labels:
+            # SR4 has two factors per Epair type.  An exact TYPE[TERM]
+            # override wins; TYPE=VALUE remains convenient for single-term SRs.
+            indexed_name = f"{name}[{basis_term}]"
+            if indexed_name in epair_start_values:
+                epair0_values.append(epair_start_values[indexed_name])
+                used_epair_starts.add(indexed_name)
+            elif name in epair_start_values:
+                epair0_values.append(epair_start_values[name])
+                used_epair_starts.add(name)
+            else:
+                epair0_values.append(h_parameters[name])
+        unused_epair_starts = sorted(set(epair_start_values) - used_epair_starts)
+        if unused_epair_starts:
+            raise SystemExit("--epair does not match any active Epair factor: " + ", ".join(unused_epair_starts))
+        epair0 = np.asarray(epair0_values)
         print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-factors={len(epair0)}")
         if args.baseline_only:
             print("mode: baseline-only (unmodified Morse+Coulomb)")
@@ -317,10 +336,10 @@ def main() -> None:
             h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
         if not (args.epair_only or args.baseline_only):
             print("final H values:")
-            for name, value in zip(hvalues, h, strict=True):
+            for name, value in zip(hvalues, h):
                 print(f"  {name} = {value:.10g}")
         print("final Epair factors:")
-        for (name, basis_term), value in zip(epair_factor_labels, epair, strict=True):
+        for (name, basis_term), value in zip(epair_factor_labels, epair):
             suffix = "" if basis_columns == 1 else f"[{basis_term}]"
             print(f"  {name}{suffix} = {value:.10g}")
         print(f"final fit RMSE: {rmse * EV_TO_KCAL:.6f} kcal/mol")
@@ -333,11 +352,13 @@ def main() -> None:
             epair_coefficients = np.asarray([epair[ie] * h[ia] for _, ie, ia in epair_terms])
             np.savez_compressed(args.output, section=np.asarray(args.section), h_names=np.asarray(list(hvalues)), h_values=h,
                                 epair_names=np.asarray([name for name, _ in epair_factor_labels]), epair_values=epair,
+                                epair_factor_terms=np.asarray([term for _, term in epair_factor_labels]),
+                                h_initial=h0, epair_initial=epair0,
                                 epair_columns=epair_columns, epair_coefficients=epair_coefficients, reference=refs, baseline=base,
                                 model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
                                 sample_section=sample_section, sample_angle=sample_angle, sample_distance=sample_distance,
                                 basis=args.basis, lepairs=args.lepairs, r0=args.r0, cutoff=args.cutoff,
-                                h_kind=args.h_kind,
+                                h_kind=args.h_kind, k_morse=args.k_morse, energy_cut=args.energy_cut,
                                 model_kind=("baseline" if args.baseline_only else "hcorr" if args.hcorr_only else "epair" if args.epair_only else "joint"),
                                 epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_columns]),
                                 host_type=np.asarray([epair_label_by_col[col][1] for col in epair_columns]),

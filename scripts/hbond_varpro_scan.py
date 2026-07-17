@@ -16,8 +16,11 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Union
 
 import numpy as np
+
+from hbond_scoring import ranking_key, section_balanced_score
 
 
 EV_TO_KCAL = 23.060547831
@@ -55,19 +58,15 @@ def valid_result(path: Path) -> bool:
         return False
 
 
-def result_metrics(path: Path, minimum_window: float) -> tuple[float, float, int, int]:
+def result_metrics(path: Path) -> dict[str, Union[float, int]]:
     with np.load(path, allow_pickle=False) as data:
         reference = data["reference"] * EV_TO_KCAL
         model = data["model"] * EV_TO_KCAL
         fit_mask = data["fit_mask"].astype(bool)
-    error = model - reference
-    fit_mask &= np.isfinite(error) & np.isfinite(reference)
-    if not np.any(fit_mask):
-        return np.inf, np.inf, 0, 0
-    low_mask = fit_mask & (reference <= np.min(reference[fit_mask]) + minimum_window)
-    rmse = float(np.sqrt(np.mean(error[fit_mask] ** 2)))
-    low_rmse = float(np.sqrt(np.mean(error[low_mask] ** 2))) if np.any(low_mask) else np.inf
-    return rmse, low_rmse, int(np.count_nonzero(fit_mask)), int(np.count_nonzero(low_mask))
+        section = data["sample_section"].astype(str)
+        angle = data["sample_angle"]
+        distance = data["sample_distance"]
+    return section_balanced_score(reference, model, fit_mask, section, angle, distance)
 
 
 def log_tail(path: Path, lines: int = 40) -> str:
@@ -103,6 +102,8 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         command.extend(("--h", hvalue))
     for fixed in args.fix_h:
         command.extend(("--fix-h", fixed))
+    for value in args.epair:
+        command.extend(("--epair", value))
     if task.basis == "baseline":
         command.append("--baseline-only")
     elif task.basis == "hcorr":
@@ -126,6 +127,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--section", action="append", required=True)
     parser.add_argument("--h", action="append", required=True, metavar="TYPE=VALUE")
     parser.add_argument("--fix-h", action="append", default=[], metavar="TYPE=VALUE")
+    parser.add_argument("--epair", action="append", default=[], metavar="TYPE[TERM]=VALUE")
     parser.add_argument("--lepairs-values", required=True, help="space-separated values")
     parser.add_argument("--basis", required=True, help="space-separated basis names")
     parser.add_argument("--r0-values", required=True, help="space-separated values")
@@ -156,7 +158,9 @@ def main() -> None:
         Task(basis, lepairs, r0, cutoff)
         for basis in values(args.basis, str)
         for lepairs in values(args.lepairs_values, float)
-        for r0 in values(args.r0_values, float)
+        # SR4 has no R0 parameter; retaining only the first supplied value
+        # avoids duplicate calculations with identical physics.
+        for r0 in (values(args.r0_values, float)[:1] if basis == "sr4" else values(args.r0_values, float))
         for cutoff in values(args.cutoff_values, float)
     ]
     if args.include_hcorr_only:
@@ -188,19 +192,25 @@ def main() -> None:
                 print(f"ERROR {completed}/{len(pending)}: {task_name(task, args.label)}\n{exc}", file=sys.stderr, flush=True)
 
     rows = []
-    for task in tasks:
-        output = results_dir / f"{task_name(task, args.label)}.npz"
+    for output in sorted(results_dir.glob("*.npz")):
         if not valid_result(output):
             continue
-        rmse, low_rmse, nfit, nlow = result_metrics(output, args.minimum_window)
-        rows.append((low_rmse, rmse, task, nfit, nlow, output))
-    rows.sort(key=lambda row: (row[0], row[1]))
+        with np.load(output, allow_pickle=False) as data:
+            task = Task(str(data["basis"].item()), float(data["lepairs"]), float(data["r0"]), float(data["cutoff"]))
+        if task.basis == "sr9":
+            continue  # Exact SR3 duplicate retained only for plotting old archives.
+        score = result_metrics(output)
+        rows.append((score, task, output))
+    rows.sort(key=lambda row: ranking_key(row[0]))
     summary = args.outdir / "ranking.dat"
     with summary.open("w") as handle:
-        handle.write("# rank low_rmse_kcal rmse_kcal nfit nminimum basis Lepairs R0 cutoff result\n")
-        for rank, (low_rmse, rmse, task, nfit, nlow, output) in enumerate(rows, start=1):
+        handle.write("# rank geom_fail missing_bound model_only_wells rmin_rmse_Ang rmin_penalty well_count_mismatch well_position_score well_depth_score emin_rmse_kcal map_rmse_kcal low_rmse_kcal unsafe_score fit_rmse_kcal nfit nbound basis Lepairs R0 cutoff result\n")
+        for rank, (score, task, output) in enumerate(rows, start=1):
             handle.write(
-                f"{rank:5d} {low_rmse:14.8f} {rmse:14.8f} {nfit:6d} {nlow:8d} "
+                f"{rank:5d} {score['geometry_failures']:9d} {score['missing_bound']:13d} {score['spurious_bound']:14d} "
+                f"{score['rmin_rmse']:14.8f} {score['rmin_penalty']:12.6f} {score['well_count_mismatch']:19d} {score['well_position_score']:19.6f} {score['well_depth_score']:16.6f} "
+                f"{score['emin_rmse']:14.8f} {score['map_rmse']:13.8f} {score['low_rmse']:13.8f} "
+                f"{score['unsafe_score']:12.6f} {score['fit_rmse']:13.8f} {score['nfit']:6d} {score['nbound']:6d} "
                 f"{task.basis:10s} {task.lepairs:7.3f} {task.r0:7.3f} {task.cutoff:7.3f} {output.name}\n"
             )
     print(f"ranking: {len(rows)} models written to {summary}", flush=True)

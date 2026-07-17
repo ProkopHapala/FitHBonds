@@ -34,7 +34,7 @@ FitHBonds is a C++ library with Python bindings for fitting hydrogen bond intera
 - **Model macros**: `ENERGY_MorseQ_PAIR`, `ENERGY_LJQH2_PAIR`, `MODEL_MorseQ_PAIR`, etc.
 - **Derivative tests**: Compares CPU vs GPU analytical derivatives
 
-### Linear Epair Correction Fitting
+### Legacy Streamed Linear Epair Correction Fitting
 
 - **C++ streamed normal equations**: `buildNormalEqs_Epair()` accumulates `A^TWA`, `A^Twb`, `sumWB2` directly in C++ — no design matrix materialized
 - **Per-type column mapping**: `buildPairFits()` assigns `npow` columns per epair type (not per epair–atom pair), matching the model's per-type coefficient structure
@@ -46,7 +46,24 @@ FitHBonds is a C++ library with Python bindings for fitting hydrogen bond intera
 - **Parity test**: `test_linear_epair_headless.py` verifies streamed normal equations match explicit Python matrix construction
 - **Diagnostic scripts**: `diagnose_fit.py` (headless fit + plots), `verify_consistency.py` (Emodel = Ebase + phi^T x check)
 
-Key design: RESP charges and Morse parameters are fixed; only epair short-range correction coefficients are fitted linearly. The fit solves for per-type coefficients that directly map to the model's `typeREQs[epairType].array[0..npow-1]`.
+This is a legacy/diagnostic linear path.  The current production campaign below
+instead optimizes factorized atomic Hcorr and Epair factors with sign-constrained
+Gauss-Newton updates, preserving the physical product mixing rule.
+
+### Headless Variable-Projection Campaign
+
+- **Current input source**: `inputs/` is deployment-provided; local development uses a `REFERENCE` symlink and cluster staging dereferences it into scratch.
+- **Runtime type tables**: production campaign scripts use `data/hbond/AtomTypes.dat` and `data/hbond/ElementTypes.dat`, which include typed epairs such as `E_O_3` and `E_H_O`.
+- **Per-system wrapper**: `scripts/run_hbond_varpro_scan.sh` derives scan sections and active atom types from `sysname`.
+- **Resumable scan cache**: `scripts/hbond_varpro_scan.py` skips valid existing `results/*.npz` files unless `--force` is used.
+- **Fitter**: `scripts/hbond_mixing_gn.py` supports joint Hcorr/Epair fitting, Hcorr-only, Epair-only, and baseline-only modes.
+- **Explicit starts**: `run_hbond_varpro_scan.sh` accepts `h_start_values`, `epair_start_values`, and `start_label`; `hbond_mixing_gn.py` accepts `--epair TYPE=VALUE` and `--epair TYPE[TERM]=VALUE` for SR4-style multi-term starts.
+- **Scanned SR families**: default production scans use `sr1` through `sr8`; `sr9` is omitted because it is identical to `sr3` for the current smooth-cutoff form.
+- **Ranking**: `ranking.dat` uses section-balanced diagnostics from `hbond_scoring.py`, including well-count failures, well-position/depth scores, map/low/fit RMSE, and unsafe-score penalties.
+- **Plotting**: `plot_hbond_varpro.py` renders ranked `nearmin` and `symmetric` PNGs and removes stale `rank*.png` files that no longer correspond to the selected ranking set.
+- **Bookkeeping**: `doc/bookkeeping_fit_hbonds.md` records current data paths, result directories, result counts, batch-log completion timestamps, and restart commands.
+- **Current campaign plan**: Morse-only coarse branches retain `(Hcorr, SR, Ecut, SRcut)` separately, followed by two bounded axial `Lepairs`/`R0`/`kMorse` refinements and mixed-start basin checks for the strongest branches.
+- **Next physical extensions**: FireCore-parity Buck and LJ* baselines; per-Epair-type `Lepairs` and radial `R0`; then per-atom-type or pair `kMorse` with an explicit mixing rule.  See the future-development plan in `doc/bookkeeping_fit_hbonds.md`.
 
 ### Relaxation (Iterative Gradient Descent) — Parity with Linear Fit
 
@@ -124,20 +141,20 @@ print(f"Optimized RMSE: {np.sqrt(np.mean((Es_opt - Erefs)**2)):.4f} eV")
 cd /path/to/FitHBonds/cpp
 
 # Debug build (default)
-cmake -B build -S .
-cmake --build build -j4
+cmake -B Build -S .
+cmake --build Build -j4
 
 # Release build
- cmake -B build -S . -DRELEASE=ON
- cmake --build build -j4
+ cmake -B Build -S . -DRELEASE=ON
+ cmake --build Build -j4
 
 # With AddressSanitizer
- cmake -B build -S . -DWITH_ASAN=ON
- cmake --build build -j4
+ cmake -B Build -S . -DWITH_ASAN=ON
+ cmake --build Build -j4
 
 # With OpenMP
- cmake -B build -S . -DWITH_OMP=ON
- cmake --build build -j4
+ cmake -B Build -S . -DWITH_OMP=ON
+ cmake --build Build -j4
 ```
 
 The shared library is written to `Build/libs/Molecular/libFitREQ_lib.so`.
@@ -177,7 +194,11 @@ FitHBonds/
 │   └── molecular/               # Molecular headers (FitREQ, MMFF, Atoms)
 ├── data/
 │   ├── AtomTypes.dat            # MMFF atom type parameters
-│   └── ElementTypes.dat         # Element parameters
+│   ├── ElementTypes.dat         # Element parameters
+│   └── hbond/                   # H-bond runtime type tables for headless scans
+├── inputs/                     # Deployment-provided scan directory
+├── scripts/                     # Headless campaign, scoring, refinement, plotting
+├── work/hbond_varpro/           # Cached per-system results/logs/rankings/plots
 ├── doc/                         # This documentation
 ├── pyBall/                      # Python package
 │   ├── FitREQ.py                # Main Python wrapper
@@ -189,8 +210,7 @@ FitHBonds/
 │       ├── NonBondFitting.py
 │       ├── OpenCLBase.py
 │       └── clUtils.py
-└── tests/tFitREQ/               # Test scripts and data
-    ├── wb97m_input/             # Reference XYZ scans (203 files)
+└── tests/tFitREQ/               # Test scripts and DOF selections
     ├── dofSelection_*.dat       # DOF parameter bounds
     └── *.py                     # Test scripts
 ```
@@ -219,6 +239,7 @@ Some test scripts reference data not present in this repo:
 - `opt_2D_2.py`: `ref_path = "/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/FitREQ/DFT_2D/"`
 - `opt_mini.py`: `input_2CH2NH.xyz`, `dofSelection_CH2NH_LJ.dat`
 - `check_fitREQ_energy_ocl.py`: `HHalogens/porcessed/HBr-D1_HBr-A1.xyz`
+- Older docs/scripts may mention `tests/tFitREQ/wb97m_input/`, but the current headless campaign uses the root-level `inputs/` scan directory.
 
 **Solution**: Copy from FireCore or generate matching test data.
 
@@ -276,8 +297,8 @@ import sys; sys.path.insert(0, '.')
 from pyBall import FitREQ as fit
 fit.loadTypes()
 fit.loadDOFSelection('tests/tFitREQ/dofSelection_H2O_Morse.dat')
-fit.loadXYZ('tests/tFitREQ/wb97m_input/C4H3NO2-D1_H2O-A1.xyz', bAddEpairs=True)
-Erefs, x0s = fit.read_xyz_data('tests/tFitREQ/wb97m_input/C4H3NO2-D1_H2O-A1.xyz')
+fit.loadXYZ('inputs/H2O-A1_H2O-D1-y.xyz', bAddEpairs=True)
+Erefs, x0s = fit.read_xyz_data('inputs/H2O-A1_H2O-D1-y.xyz')
 fit.setup(imodel=1, EvalJ=1, WriteJ=1, Regularize=1)
 Eerr, Es, Fs = fit.getEs()
 print(f'Loaded {len(Erefs)} samples, RMSE = {((Es - Erefs)**2).mean()**0.5:.3f} eV')

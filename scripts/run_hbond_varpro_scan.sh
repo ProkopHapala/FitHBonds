@@ -13,8 +13,15 @@ sysname="${sysname:-H2O-H2O}"
 k_morse="${k_morse:-1.7}"
 h_kind="${h_kind:-1}"
 h_scales="${h_scales:-0.20}"
+# Optional explicit start vector.  Values are signed and space-separated, e.g.
+# h_start_values='O_3=-0.2 H_O=2.0' epair_start_values='E_O_3=-0.05 E_H_O=0.5'.
+# When present it supersedes h_scales for this invocation.
+h_start_values="${h_start_values:-}"
+epair_start_values="${epair_start_values:-}"
+start_label="${start_label:-}"
 lepairs_values="${lepairs_values:-0.80 1.00 1.20}"
-basis="${basis:-sr1 sr2 sr3 sr4 sr5 sr6 sr7 sr8 sr9}"
+# SR9 is identical to SR3 (sech times the same smooth cutoff), so do not scan it.
+basis="${basis:-sr1 sr2 sr3 sr4 sr5 sr6 sr7 sr8}"
 r0_values="${r0_values:-0.5 1.0 1.5 2.0}"
 cutoff_values="${cutoff_values:-3.0 5.0}"
 energy_cut="${energy_cut:-5.0}"
@@ -119,21 +126,48 @@ if [ "$epair_only" = 1 ]; then mode_args+=(--epair-only); fi
 if [ "$reference_models" = 1 ]; then mode_args+=(--include-hcorr-only --include-baseline); fi
 
 if [ "$task" = fit ] || [ "$task" = all ]; then
-for h_scale in $h_scales; do
+if [ -n "$h_start_values" ]; then
+    h_start_sets=("$h_start_values")
+else
+    h_start_sets=()
+    for h_scale in $h_scales; do h_start_sets+=("$h_scale"); done
+fi
+for start_set in "${h_start_sets[@]}"; do
     h_args=()
-    for atom_type in "${active_types[@]}"; do
-        if [ "${h_signs[$atom_type]}" -lt 0 ]; then
-            h_args+=(--h "$atom_type=-$h_scale")
-        else
-            h_args+=(--h "$atom_type=$h_scale")
-        fi
-    done
-    label="${task_label}__H${h_scale//-/m}"
+    if [ -n "$h_start_values" ]; then
+        declare -A explicit_h=()
+        for item in $start_set; do
+            atom_type=${item%%=*}
+            explicit_h[$atom_type]=${item#*=}
+        done
+        for atom_type in "${active_types[@]}"; do
+            if [ -z "${explicit_h[$atom_type]:-}" ]; then
+                printf 'ERROR: explicit start is missing active type %s\n' "$atom_type" >&2
+                exit 1
+            fi
+            h_args+=(--h "$atom_type=${explicit_h[$atom_type]}")
+        done
+        h_scale=${explicit_h[$gauge_type]}
+        label="${task_label}__${start_label:-Hcustom}"
+    else
+        h_scale=$start_set
+        for atom_type in "${active_types[@]}"; do
+            if [ "${h_signs[$atom_type]}" -lt 0 ]; then
+                h_args+=(--h "$atom_type=-$h_scale")
+            else
+                h_args+=(--h "$atom_type=$h_scale")
+            fi
+        done
+        label="${task_label}__H${h_scale//-/m}"
+    fi
     if [ "$h_kind" != 1 ]; then label="${task_label}__HcorrH${h_kind}__H${h_scale//-/m}"; fi
+    if [ -n "$h_start_values" ] && [ "$h_kind" != 1 ]; then label="${task_label}__HcorrH${h_kind}__${start_label:-Hcustom}"; fi
     label="${label//./p}"
-    printf '=== %s: H start %s, fixed gauge %s ===\n' "$sysname" "$h_scale" "$gauge_type"
+    printf '=== %s: H start %s, fixed gauge %s ===\n' "$sysname" "$start_set" "$gauge_type"
+    epair_args=()
+    for item in $epair_start_values; do epair_args+=(--epair "$item"); done
     python3 "$repo_dir/scripts/hbond_varpro_scan.py" \
-        "${sections[@]}" "${h_args[@]}" --fix-h "$gauge_type=$h_scale" \
+        "${sections[@]}" "${h_args[@]}" "${epair_args[@]}" --fix-h "$gauge_type=$h_scale" \
         --lepairs-values "$lepairs_values" --basis "$basis" \
         --r0-values "$r0_values" --cutoff-values "$cutoff_values" \
         --label "$label" --outdir "$outdir" --k-morse "$k_morse" \

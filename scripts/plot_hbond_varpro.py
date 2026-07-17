@@ -66,7 +66,7 @@ def short_section_name(section: str) -> str:
 
 
 def support_mask(section: str, angle: np.ndarray, distance: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
-    present = {(round(float(a), 6), round(float(r), 6)) for a, r in zip(angle, distance, strict=True)}
+    present = {(round(float(a), 6), round(float(r), 6)) for a, r in zip(angle, distance)}
     angles = np.unique(angle)
     radii = np.unique(distance)
     valid = np.zeros((len(angles) - 1, len(radii) - 1), dtype=bool)
@@ -145,7 +145,7 @@ def plot_map(axis: plt.Axes, section: str, angle: np.ndarray, distance: np.ndarr
 
 def minline(angle: np.ndarray, distance: np.ndarray, energy: np.ndarray) -> np.ndarray:
     grouped: dict[float, list[tuple[float, float]]] = defaultdict(list)
-    for a, r, e in zip(angle, distance, energy, strict=True):
+    for a, r, e in zip(angle, distance, energy):
         if np.isfinite(e): grouped[float(a)].append((float(r), float(e)))
     rows = []
     for a, values in sorted(grouped.items()):
@@ -192,7 +192,7 @@ def sr_terms(basis: str, r: np.ndarray, r0: float, cutoff: float) -> list[np.nda
     raise ValueError(f"unsupported plotted basis {basis}")
 
 
-def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: float, vmax: float, cmap: str, suffix: str) -> None:
+def plot_result(rank: int, path: Path, score: dict[str, str], outdir: Path, input_dir: Path, vmin: float, vmax: float, cmap: str, suffix: str) -> None:
     with np.load(path, allow_pickle=False) as z:
         reference = z["reference"] * EV_TO_KCAL; model = z["model"] * EV_TO_KCAL; fit_mask = z["fit_mask"].astype(bool)
         if "sample_section" in z.files:
@@ -202,7 +202,8 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
             model_kind = str(z["model_kind"].item()) if "model_kind" in z.files else "joint"
             coefficient = z["epair_coefficients"]; etype = z["epair_type"].astype(str); host = z["host_type"].astype(str); term = z["basis_term"]
             h_names = z["h_names"].astype(str); h_values = z["h_values"]
-            epair_names = z["epair_names"].astype(str); epair_values = z["epair_values"]
+            epair_names = z["epair_names"].astype(str) if "epair_names" in z.files else np.asarray([], dtype=str)
+            epair_values = z["epair_values"] if "epair_values" in z.files else np.asarray([])
         else:
             sections = [str(item) for item in z["section"]]
             section, angle, distance = input_metadata(input_dir, sections)
@@ -215,7 +216,7 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
     sections = list(dict.fromkeys(section))
     finite = np.isfinite(reference) & np.isfinite(model)
     emin = float(np.min(reference[finite])); diff = model - reference
-    fig, axes = plt.subplots(len(sections) + 1, 5, figsize=(16, 4.5 * (len(sections) + 1)), gridspec_kw={"width_ratios": [1, 1, 1, 1, 1]})
+    fig, axes = plt.subplots(len(sections) + 1, 5, figsize=(18, 4.5 * (len(sections) + 1)), gridspec_kw={"width_ratios": [1, 1, 1, 1, 1]})
     fig.subplots_adjust(top=.96, bottom=.04, left=.06, right=.94, hspace=.18, wspace=.02)
     corr = axes[0, 0]
     corr.scatter(reference[~fit_mask], model[~fit_mask], s=5, color="0.7", alpha=.2, label="excluded")
@@ -231,7 +232,7 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
         r = np.linspace(0, 7, 500); terms = sr_terms(basis, r, r0, cutoff)
         for pair in sorted(set(zip(etype, host))):
             value = np.zeros_like(r)
-            for c, e, h, t in zip(coefficient, etype, host, term, strict=True):
+            for c, e, h, t in zip(coefficient, etype, host, term):
                 if (e, h) == pair: value += c * EV_TO_KCAL * terms[int(t)]
             function.plot(r, value, label=f"{pair[0]}-{pair[1]}")
         function.axhline(0, color="0.5", lw=.8); function.legend(frameon=False, fontsize=7)
@@ -244,7 +245,7 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
         parameter_lines = ["No fitted parameters", "Morse + Coulomb only"]
     else:
         parameter_lines = ["Optimized parameters" if model_kind != "epair" else "Fixed parameters", "atomic H [.]" ]
-        parameter_lines.extend(f"  {name:<8s} {value:+.5f}" for name, value in zip(h_names, h_values, strict=True))
+        parameter_lines.extend(f"  {name:<8s} {value:+.5f}" for name, value in zip(h_names, h_values))
     if len(epair_values):
         parameter_lines.append("Epair amplitudes [kcal/mol]")
         if basis == "sr4":
@@ -252,9 +253,26 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
                 parameter_lines.append(f"  {epair_names[offset]}.R {epair_values[offset] * EV_TO_KCAL:+.5f}")
                 parameter_lines.append(f"  {epair_names[offset]}.H {epair_values[offset + 1] * EV_TO_KCAL:+.5f}")
         else:
-            parameter_lines.extend(f"  {name:<8s} {value * EV_TO_KCAL:+.5f}" for name, value in zip(epair_names, epair_values, strict=True))
-    parameters.text(.02, .98, "\n".join(parameter_lines), va="top", ha="left", fontsize=14, family="monospace", transform=parameters.transAxes)
-    for axis in (axes[0, 2], axes[0, 4]): axis.axis("off")
+            parameter_lines.extend(f"  {name:<8s} {value * EV_TO_KCAL:+.5f}" for name, value in zip(epair_names, epair_values))
+    parameters.text(.02, .98, "\n".join(parameter_lines), va="top", ha="left", fontsize=12, family="monospace", transform=parameters.transAxes)
+    axes[0, 2].axis("off")
+    diagnostics = axes[0, 4]
+    diagnostics.axis("off")
+    diagnostic_lines = [
+        "Ranking diagnostics",
+        f"missing DFT wells   {score['geometry_failures']}",
+        f"model-only wells    {score['spurious_bound']}",
+        f"rmin RMSE           {float(score['rmin_rmse']):.3f} Ang",
+        f"rmin penalty        {float(score['rmin_penalty']):.3f}",
+        f"well-count mismatch {score['well_count_mismatch']}",
+        f"well position score {float(score['well_position_score']):.3f}",
+        f"well depth score    {float(score['well_depth_score']):.3f}",
+        f"emin RMSE           {float(score['emin_rmse']):.3f} kcal/mol",
+        f"map RMSE            {float(score['map_rmse']):.3f} kcal/mol",
+        f"low RMSE            {float(score['low_rmse']):.3f} kcal/mol",
+        f"unsafe score        {float(score['unsafe_score']):.3f}",
+    ]
+    diagnostics.text(.02, .98, "\n".join(diagnostic_lines), va="top", ha="left", fontsize=10, family="monospace", transform=diagnostics.transAxes)
     energy_image = difference_image = None
     for row, name in enumerate(sections, 1):
         mask = section == name; a, d = angle[mask], distance[mask]
@@ -279,11 +297,11 @@ def plot_result(rank: int, path: Path, outdir: Path, input_dir: Path, vmin: floa
     outdir.mkdir(parents=True, exist_ok=True); fig.savefig(outdir / f"rank{rank:03d}__{path.stem}-{suffix}.png", dpi=160); plt.close(fig)
 
 
-def plot_one(rank: int, path: Path, outdir: Path, input_dir: Path) -> str:
+def plot_one(rank: int, path: Path, score: dict[str, str], outdir: Path, input_dir: Path) -> str:
     with np.load(path, allow_pickle=False) as data:
         emin = float(np.nanmin(data["reference"] * EV_TO_KCAL))
-    plot_result(rank, path, outdir, input_dir, emin, -emin, "bwr", "symmetric")
-    plot_result(rank, path, outdir, input_dir, emin, emin + 2.0, "viridis", "nearmin")
+    plot_result(rank, path, score, outdir, input_dir, emin, -emin, "bwr", "symmetric")
+    plot_result(rank, path, score, outdir, input_dir, emin, emin + 2.0, "viridis", "nearmin")
     return f"rank{rank:03d} {path.name}"
 
 
@@ -296,24 +314,33 @@ def main() -> None:
     parser.add_argument("--best-n", type=int, default=24)
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
-    ranked: list[tuple[int, Path]] = []
+    ranked: list[tuple[int, Path, dict[str, str]]] = []
     for line in args.ranking.read_text().splitlines():
         if line.startswith("#") or not line.strip(): continue
         fields = line.split()
-        ranked.append((int(fields[0]), args.results_dir / fields[-1]))
-    files = [(rank, path) for rank, path in ranked if path.is_file()]
+        ranked.append((int(fields[0]), args.results_dir / fields[-1], dict(zip(("rank", "geometry_failures", "missing_bound", "spurious_bound", "rmin_rmse", "rmin_penalty", "well_count_mismatch", "well_position_score", "well_depth_score", "emin_rmse", "map_rmse", "low_rmse", "unsafe_score", "fit_rmse", "nfit", "nbound", "basis", "lepairs", "r0", "cutoff", "result"), fields))))
+    files = [(rank, path, score) for rank, path, score in ranked if path.is_file()]
     references = []
     regular = []
-    for rank, path in files:
+    for rank, path, score in files:
         with np.load(path, allow_pickle=False) as data:
             kind = str(data["model_kind"].item()) if "model_kind" in data.files else "joint"
-        (references if kind in ("baseline", "hcorr") else regular).append((rank, path))
+        (references if kind in ("baseline", "hcorr") else regular).append((rank, path, score))
     if args.best_n >= 0: regular = regular[:args.best_n]
     files = regular + references
+    expected = {
+        f"rank{rank:03d}__{path.stem}-{suffix}.png"
+        for rank, path, _ in files
+        for suffix in ("symmetric", "nearmin")
+    }
+    if args.outdir.exists():
+        for stale in args.outdir.glob("rank*.png"):
+            if stale.name not in expected:
+                stale.unlink()
     workers = max(1, min(args.workers, 4, len(files)))
     print(f"plotting {len(files)} models with {workers} workers", flush=True)
     with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(plot_one, rank, path, args.outdir, args.input_dir) for rank, path in files]
+        futures = [pool.submit(plot_one, rank, path, score, args.outdir, args.input_dir) for rank, path, score in files]
         for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
             print(f"plot {index}/{len(files)}: {future.result()}", flush=True)
 

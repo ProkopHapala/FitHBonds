@@ -12,6 +12,7 @@ Given a set of dimer interaction energy curves (e.g., from DFT / wB97M-V), FitHB
 3. **Optimizes force-field parameters** (REQH: Radius, Energy, charge, H-bond strength) to minimize the RMS error vs reference
 4. **Compares CPU and GPU results** — analytical derivatives checked against numerical finite differences
 5. **Linear epair correction fitting** — streamed normal equations for finite-support electron-pair short-range corrections on top of a fixed atom-only Morse+Coulomb baseline (no design matrix materialized)
+6. **Runs resumable headless H-bond campaigns** — variable-projection scans over SR basis families, H-correction variants, Morse stiffness, epair length, R0, and cutoff values, with per-system cached `.npz` results, ranking tables, and plots.
 
 The code is header-only C++ (except the single `FitREQ_lib.cpp` wrapper) with Python bindings via `ctypes`.
 
@@ -59,6 +60,39 @@ Key files:
 - `pyBall/OCL/FittingDriver.py` — OpenCL driver
 - `pyBall/OCL/NonBondFitting.py` — high-level fitting wrappers
 
+### 3. Headless variable-projection campaign scripts
+
+The current production workflow lives in `scripts/` and uses a
+deployment-provided `inputs/` scan directory.  Local development may expose it
+as a symlink; cluster staging dereferences it into scratch:
+
+```text
+inputs -> <wB97M scan directory>
+```
+
+Typical commands:
+
+```bash
+# One system, fit + plot from cached results where possible
+sysname=H2O-H2O workers=16 task=all task_label=v4 scripts/run_hbond_varpro_scan.sh
+
+# All supported homopairs
+workers=16 task=all task_label=v4 scripts/run_hbond_varpro_all_homopairs.sh
+
+# Conservative multi-stage holiday campaign
+workers=2 scripts/run_hbond_holiday_campaign.sh
+```
+
+Main outputs are under `work/hbond_varpro/<system>/`:
+
+- `results/*.npz` — cached fit outputs
+- `logs/*.log` — per-fit logs
+- `ranking.dat` — section-balanced ranking diagnostics
+- `plots/*.png` — rendered ranked diagnostics
+
+See `doc/bookkeeping_fit_hbonds.md` for the current input/result locations,
+batch-log timestamps, restart commands, and caveats.
+
 ## Build instructions
 
 ### Prerequisites
@@ -73,20 +107,20 @@ Key files:
 cd cpp
 
 # Debug build (default)
-cmake -B build -S .
-cmake --build build -j4
+cmake -B Build -S .
+cmake --build Build -j4
 
 # Release build (optimized)
-cmake -B build -S . -DRELEASE=ON
-cmake --build build -j4
+cmake -B Build -S . -DRELEASE=ON
+cmake --build Build -j4
 
 # With AddressSanitizer (debug memory issues)
-cmake -B build -S . -DWITH_ASAN=ON
-cmake --build build -j4
+cmake -B Build -S . -DWITH_ASAN=ON
+cmake --build Build -j4
 
 # With OpenMP (multi-threaded evaluation)
-cmake -B build -S . -DWITH_OMP=ON
-cmake --build build -j4
+cmake -B Build -S . -DWITH_OMP=ON
+cmake --build Build -j4
 ```
 
 The shared library is written to `cpp/Build/libs/Molecular/libFitREQ_lib.so`.
@@ -96,14 +130,14 @@ The shared library is written to `cpp/Build/libs/Molecular/libFitREQ_lib.so`.
 ### Quick verification (CPU only)
 
 ```bash
-cd tests/tFitREQ
+cd /path/to/FitHBonds
 python3 -c "
-import sys; sys.path.insert(0, '../..')
+import sys; sys.path.insert(0, '.')
 from pyBall import FitREQ as fit
 fit.loadTypes()
-fit.loadDOFSelection('dofSelection_H2O_Morse.dat')
-fit.loadXYZ('wb97m_input/C4H3NO2-D1_H2O-A1.xyz', bAddEpairs=True)
-Erefs, x0s = fit.read_xyz_data('wb97m_input/C4H3NO2-D1_H2O-A1.xyz')
+fit.loadDOFSelection('tests/tFitREQ/dofSelection_H2O_Morse.dat')
+fit.loadXYZ('inputs/H2O-A1_H2O-D1-y.xyz', bAddEpairs=True)
+Erefs, x0s = fit.read_xyz_data('inputs/H2O-A1_H2O-D1-y.xyz')
 fit.setup(imodel=1, EvalJ=1, WriteJ=1, Regularize=1)
 Eerr, Es, Fs = fit.getEs()
 import numpy as np
@@ -140,7 +174,7 @@ Compares CPU and OpenCL analytical derivatives. Needs matching DOF/XYZ files (sa
 ```bash
 cd tests/tFitREQ
 python3 check_fitREQ_ocl_cpp_derivs_.py \
-    --xyz wb97m_input/C4H3NO2-D1_H2O-A1.xyz \
+    --xyz ../../inputs/H2O-A1_H2O-D1-y.xyz \
     --dof dofSelection_H2O_Morse.dat \
     --npts 10 --morse 1 --verbose 0
 ```
@@ -163,13 +197,15 @@ FitHBonds/
 ├── data/
 │   ├── AtomTypes.dat            # MMFF atom parameters
 │   └── ElementTypes.dat         # Element parameters
+├── inputs/                     # deployment-provided wB97M scan directory
+├── scripts/                    # headless campaign, scoring, plotting
+├── work/hbond_varpro/          # cached campaign results, logs, rankings, plots
 ├── pyBall/                      # Python package
 │   ├── FitREQ.py                # ctypes wrapper for C++ lib
 │   ├── atomicUtils.py           # molecular utilities
 │   ├── cpp_utils_.py            # C++ compilation helpers
 │   └── OCL/                     # OpenCL Python wrappers
-├── tests/tFitREQ/               # test scripts + reference XYZ scans
-│   ├── wb97m_input/             # 203 dimer scan files
+├── tests/tFitREQ/               # test scripts + DOF selections
 │   ├── dofSelection_*.dat       # DOF bounds
 │   └── *.py                     # test scripts
 ├── tests/RigidAtomHfunc/        # rigid atom angular function tests
@@ -179,6 +215,7 @@ FitHBonds/
 │   └── h2o_sp3_viewer.html      # WebGL interactive viewer for water sp3 orbitals
 └── doc/
     ├── status.md                # detailed status & known issues
+    ├── bookkeeping_fit_hbonds.md # current data/results/restart map
     └── ideas/angular_hbond_model.md  # design: angular H-bond correction model
 ```
 
@@ -290,6 +327,8 @@ Raw DFT .xyz files (CARBSIS/.../confs/wb97m-split/)
 |---|---|
 | `opt_mini.py` | `wb97m_input/C4H3NO2-D1_H2O-A1.xyz` (relative, data not in repo) |
 | `opt_2D_2.py` | `wb97m_input/` (relative) or `/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/FitREQ/DFT_2D/` (FireCore version) |
+| `run_hbond_varpro_scan.sh` | `inputs/*.xyz`, where `inputs` is the deployment-provided scan directory |
+| `hbond_mixing_gn.py` | `--input-dir`, defaulting to `inputs` |
 | `opt_2D_new.py` (FireCore) | `../tFitREQ_PN/wb97m-split/` or `/home/prokop/Desktop/CARBSIS/PEOPLE/Paolo/HbondFit_small_mols_2025_08_15/confs/wb97m-split/` |
 | `check_fitREQ_energy_ocl.py` | `tests/tFitREQ/HHalogens/porcessed/` (not in repo) |
 | `plot_ocl_energy.py` | `wb97m_input/H2O-A1_H2O-D1.xyz` (not in repo) |
