@@ -1299,11 +1299,16 @@ void buildLinearPairFits(){
                 const bool bEpj=adata->host[j]>=0;
                 const int tj=atoms->atypes[j];
                 if(bEpi!=bEpj){
-                    const int te=bEpi ? ti : tj;
-                    const int ta=bEpi ? tj : ti;
+                    const int ie=bEpi ? i : j;
+                    const int ia=bEpi ? j : i;
+                    const int te=atoms->atypes[ie];
+                    const int ta=atoms->atypes[ia];
+                    const int th=atoms->atypes[adata->host[ie]];
+                    if(!fittedTypes[th] || !fittedTypes[ta]) continue;
                     LinearPairFit& fit=linearPairFits[te*ntype+ta];
                     if(fit.epairCol<0){ fit.epairCol=nLinearCols; nLinearCols+=getNEpair(); }
                 }else if(!bEpi){
+                    if(!fittedTypes[ti] || !fittedTypes[tj]) continue;
                     const int tlo=(ti<tj)?ti:tj;
                     const int thi=(ti<tj)?tj:ti;
                     LinearPairFit& fit=linearPairFits[tlo*ntype+thi];
