@@ -260,17 +260,20 @@ def plot_result(rank: int, path: Path, score: dict[str, str], outdir: Path, inpu
     diagnostics.axis("off")
     diagnostic_lines = [
         "Ranking diagnostics",
-        f"missing DFT wells   {score['geometry_failures']}",
-        f"model-only wells    {score['spurious_bound']}",
-        f"rmin RMSE           {float(score['rmin_rmse']):.3f} Ang",
-        f"rmin penalty        {float(score['rmin_penalty']):.3f}",
-        f"well-count mismatch {score['well_count_mismatch']}",
-        f"well position score {float(score['well_position_score']):.3f}",
-        f"well depth score    {float(score['well_depth_score']):.3f}",
-        f"emin RMSE           {float(score['emin_rmse']):.3f} kcal/mol",
-        f"map RMSE            {float(score['map_rmse']):.3f} kcal/mol",
-        f"low RMSE            {float(score['low_rmse']):.3f} kcal/mol",
-        f"unsafe score        {float(score['unsafe_score']):.3f}",
+        f"composite score     {float(score.get('composite_score', float('nan'))):.3f}",
+        f"missing DFT wells   {score.get('geometry_failures', '?')}",
+        f"model-only wells    {score.get('spurious_bound', '?')}",
+        f"missing-well pen.   {float(score.get('missing_well_penalty', 0.0)):.3f}",
+        f"model-only pen.     {float(score.get('spurious_well_penalty', 0.0)):.3f}",
+        f"rmin RMSE           {float(score.get('rmin_rmse', float('nan'))):.3f} Ang",
+        f"rmin penalty        {float(score.get('rmin_penalty', float('nan'))):.3f}",
+        f"well-count mismatch {score.get('well_count_mismatch', '?')}",
+        f"well position score {float(score.get('well_position_score', float('nan'))):.3f}",
+        f"well depth score    {float(score.get('well_depth_score', float('nan'))):.3f}",
+        f"emin RMSE           {float(score.get('emin_rmse', float('nan'))):.3f} kcal/mol",
+        f"map RMSE            {float(score.get('map_rmse', float('nan'))):.3f} kcal/mol",
+        f"low RMSE            {float(score.get('low_rmse', float('nan'))):.3f} kcal/mol",
+        f"unsafe score        {float(score.get('unsafe_score', float('nan'))):.3f}",
     ]
     diagnostics.text(.02, .98, "\n".join(diagnostic_lines), va="top", ha="left", fontsize=10, family="monospace", transform=diagnostics.transAxes)
     energy_image = difference_image = None
@@ -315,10 +318,17 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1)
     args = parser.parse_args()
     ranked: list[tuple[int, Path, dict[str, str]]] = []
+    columns: list[str] | None = None
     for line in args.ranking.read_text().splitlines():
-        if line.startswith("#") or not line.strip(): continue
+        if line.startswith("#"):
+            columns = line[1:].split()
+            continue
+        if not line.strip():
+            continue
         fields = line.split()
-        ranked.append((int(fields[0]), args.results_dir / fields[-1], dict(zip(("rank", "geometry_failures", "missing_bound", "spurious_bound", "rmin_rmse", "rmin_penalty", "well_count_mismatch", "well_position_score", "well_depth_score", "emin_rmse", "map_rmse", "low_rmse", "unsafe_score", "fit_rmse", "nfit", "nbound", "basis", "lepairs", "r0", "cutoff", "result"), fields))))
+        if columns is None or len(fields) != len(columns):
+            raise SystemExit(f"Cannot parse ranking row: {line}")
+        ranked.append((int(fields[0]), args.results_dir / fields[-1], dict(zip(columns, fields))))
     files = [(rank, path, score) for rank, path, score in ranked if path.is_file()]
     references = []
     regular = []

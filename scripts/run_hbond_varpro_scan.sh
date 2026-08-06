@@ -6,7 +6,7 @@
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-inputs_dir="$repo_dir/inputs"
+inputs_dir="${inputs_dir:-$repo_dir/inputs}"
 hbond_data_dir="$repo_dir/data/hbond"
 
 sysname="${sysname:-H2O-H2O}"
@@ -176,8 +176,13 @@ for start_set in "${h_start_sets[@]}"; do
         --input-dir "$inputs_dir" \
         --atom-types "$hbond_data_dir/AtomTypes.dat" \
         --element-types "$hbond_data_dir/ElementTypes.dat" \
-        --workers "$workers" "${mode_args[@]}"
+        --workers "$workers" --task fit "${mode_args[@]}"
 done
+fi
+
+if [ "$task" = rank ] || [ "$task" = all ]; then
+    python3 "$repo_dir/scripts/hbond_varpro_scan.py" \
+        --task rank --outdir "$outdir"
 fi
 
 if [ "$task" = plot ] || [ "$task" = all ]; then

@@ -10,6 +10,10 @@ from scipy.signal import find_peaks
 
 
 E_FLAT = -0.25       # kcal/mol; shallower profiles are treated as unbound
+# A lost/model-only minimum becomes a substantial ranking concern only when it
+# is appreciably deeper than a nearly flat profile.  Shallow dips still enter
+# the continuous Emin and map errors below, but do not become a hard class.
+E_RELEVANT_WELL = -0.75  # kcal/mol
 R_BOUND = 5.0         # Ang
 R_ACCEPTABLE = 0.20   # Ang; geometry is acceptable below this RMSE
 HIGH_ENERGY = 5.0     # kcal/mol
@@ -19,6 +23,19 @@ WELL_PROMINENCE = 0.05  # kcal/mol; resolves the shallow H2O double well
 WELL_SEPARATION = 15.0  # degrees
 WELL_ANGLE_SCALE = 15.0  # degrees
 WELL_DEPTH_SCALE = 1.0  # kcal/mol
+
+# Composite ranking weights.  They intentionally retain geometry and the
+# low-energy map as the dominant terms, while tolerating rmin RMSE <= 0.20 A.
+WEIGHT_RMIN = 2.00
+WEIGHT_MISSING_WELL = 1.00
+WEIGHT_SPURIOUS_WELL = 0.75
+WEIGHT_WELL_COUNT = 0.35
+WEIGHT_WELL_POSITION = 0.50
+WEIGHT_WELL_DEPTH = 0.75
+WEIGHT_EMIN = 0.50
+WEIGHT_MAP = 0.50
+WEIGHT_LOW = 1.50
+WEIGHT_UNSAFE = 1.00
 
 
 def minimum_line(angle: np.ndarray, distance: np.ndarray, energy: np.ndarray) -> dict[float, tuple[float, float]]:
@@ -82,9 +99,9 @@ def section_balanced_score(
     """Score a model using geometry first, then energetics and safety.
 
     Continuous quantities are computed per section then averaged, while
-    Missing DFT-bound adsorption states are retained as ranking failures.
-    Model-only wells along DFT-flat directions are reported, but not ranked:
-    those directions have no meaningful reference adsorption geometry.
+    The raw missing/model-only-well counts are diagnostics.  Their ranking
+    contribution is continuous and only activates for a well deeper than
+    ``E_RELEVANT_WELL``; this avoids a binary classification of shallow dips.
     """
     finite = np.isfinite(reference) & np.isfinite(model)
     error = model - reference
@@ -97,6 +114,8 @@ def section_balanced_score(
     section_unsafe_scores: list[float] = []
     missing_bound = 0
     spurious_bound = 0
+    missing_well_depths: list[float] = []
+    spurious_well_depths: list[float] = []
     well_count_mismatch = 0
     n_bound = 0
 
@@ -119,8 +138,10 @@ def section_balanced_score(
             mod_bound = is_bound(mod_rmin, mod_emin)
             if ref_bound and not mod_bound:
                 missing_bound += 1
+                missing_well_depths.append(max(0.0, E_RELEVANT_WELL - ref_emin))
             elif mod_bound and not ref_bound:
                 spurious_bound += 1
+                spurious_well_depths.append(max(0.0, E_RELEVANT_WELL - mod_emin))
             elif ref_bound and mod_bound:
                 n_bound += 1
                 rerrors.append(mod_rmin - ref_rmin)
@@ -144,15 +165,20 @@ def section_balanced_score(
 
     fit = finite & fit_mask.astype(bool)
     rmin_rmse = float(np.mean(section_rmin_rmses)) if section_rmin_rmses else np.inf
-    return {
+    score: dict[str, Union[float, int]] = {
         "geometry_failures": missing_bound,
         "missing_bound": missing_bound,
         "spurious_bound": spurious_bound,
+        "missing_well_penalty": float(np.mean(missing_well_depths)) if missing_well_depths else 0.0,
+        "spurious_well_penalty": float(np.mean(spurious_well_depths)) if spurious_well_depths else 0.0,
         "rmin_rmse": rmin_rmse,
         "rmin_penalty": max(0.0, rmin_rmse - R_ACCEPTABLE) / R_ACCEPTABLE,
         "well_count_mismatch": well_count_mismatch,
-        "well_position_score": float(np.mean(section_well_position_scores)) if section_well_position_scores else np.inf,
-        "well_depth_score": float(np.mean(section_well_depth_scores)) if section_well_depth_scores else np.inf,
+        # The count mismatch already penalizes a different well topology.  If
+        # neither profile contains a resolvable angular well, there is no
+        # position/depth discrepancy to add.
+        "well_position_score": float(np.mean(section_well_position_scores)) if section_well_position_scores else 0.0,
+        "well_depth_score": float(np.mean(section_well_depth_scores)) if section_well_depth_scores else 0.0,
         "emin_rmse": float(np.mean(section_emin_scores)) if section_emin_scores else np.inf,
         "map_rmse": float(np.mean(section_map_scores)) if section_map_scores else np.inf,
         "low_rmse": float(np.mean(section_low_scores)) if section_low_scores else np.inf,
@@ -161,18 +187,25 @@ def section_balanced_score(
         "nfit": int(np.count_nonzero(fit)),
         "nbound": n_bound,
     }
+    score["composite_score"] = (
+        WEIGHT_RMIN * float(score["rmin_penalty"])
+        + WEIGHT_MISSING_WELL * float(score["missing_well_penalty"])
+        + WEIGHT_SPURIOUS_WELL * float(score["spurious_well_penalty"])
+        + WEIGHT_WELL_COUNT * float(score["well_count_mismatch"])
+        + WEIGHT_WELL_POSITION * float(score["well_position_score"])
+        + WEIGHT_WELL_DEPTH * float(score["well_depth_score"])
+        + WEIGHT_EMIN * float(score["emin_rmse"])
+        + WEIGHT_MAP * float(score["map_rmse"])
+        + WEIGHT_LOW * float(score["low_rmse"])
+        + WEIGHT_UNSAFE * float(score["unsafe_score"])
+    )
+    return score
 
 
 def ranking_key(score: dict[str, Union[float, int]]) -> tuple[Union[float, int], ...]:
     return (
-        score["geometry_failures"],
-        score["rmin_penalty"],
-        score["well_count_mismatch"],
-        score["well_position_score"],
-        score["well_depth_score"],
-        score["emin_rmse"],
-        score["map_rmse"],
+        score["composite_score"],
         score["low_rmse"],
-        score["unsafe_score"],
+        score["map_rmse"],
         score["fit_rmse"],
     )

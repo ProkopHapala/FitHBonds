@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import gzip
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -75,6 +77,15 @@ def log_tail(path: Path, lines: int = 40) -> str:
     return "".join(content[-lines:])
 
 
+def compress_log(path: Path) -> Path:
+    """Archive a failed worker log without retaining an uncompressed copy."""
+    compressed = path.with_suffix(path.suffix + ".gz")
+    with path.open("rb") as source, gzip.open(compressed, "wb") as target:
+        shutil.copyfileobj(source, target)
+    path.unlink()
+    return compressed
+
+
 def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, str]:
     temporary = output.with_suffix(".tmp.npz")
     log_path = output.parent.parent / "logs" / output.with_suffix(".log").name
@@ -115,8 +126,12 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         with log_path.open("w") as log:
             completed = subprocess.run(command, text=True, stdout=log, stderr=subprocess.STDOUT)
         if completed.returncode != 0:
-            raise RuntimeError(f"see {log_path}\n{log_tail(log_path)}")
+            tail = log_tail(log_path)
+            failed_log = compress_log(log_path)
+            raise RuntimeError(f"see {failed_log}\n{tail}")
         os.replace(temporary, output)
+        # A valid result archive is the durable record for successful fits.
+        log_path.unlink(missing_ok=True)
     finally:
         temporary.unlink(missing_ok=True)
     return output, str(log_path)
@@ -124,14 +139,15 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--section", action="append", required=True)
-    parser.add_argument("--h", action="append", required=True, metavar="TYPE=VALUE")
+    parser.add_argument("--task", choices=("fit", "rank", "all"), default="all")
+    parser.add_argument("--section", action="append", default=[])
+    parser.add_argument("--h", action="append", default=[], metavar="TYPE=VALUE")
     parser.add_argument("--fix-h", action="append", default=[], metavar="TYPE=VALUE")
     parser.add_argument("--epair", action="append", default=[], metavar="TYPE[TERM]=VALUE")
-    parser.add_argument("--lepairs-values", required=True, help="space-separated values")
-    parser.add_argument("--basis", required=True, help="space-separated basis names")
-    parser.add_argument("--r0-values", required=True, help="space-separated values")
-    parser.add_argument("--cutoff-values", required=True, help="space-separated values")
+    parser.add_argument("--lepairs-values", help="space-separated values")
+    parser.add_argument("--basis", help="space-separated basis names")
+    parser.add_argument("--r0-values", help="space-separated values")
+    parser.add_argument("--cutoff-values", help="space-separated values")
     parser.add_argument("--label", default="scan")
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--k-morse", type=float, default=1.7)
@@ -141,9 +157,9 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
-    parser.add_argument("--atom-types", type=Path, required=True)
-    parser.add_argument("--element-types", type=Path, required=True)
-    parser.add_argument("--input-dir", type=Path, required=True)
+    parser.add_argument("--atom-types", type=Path)
+    parser.add_argument("--element-types", type=Path)
+    parser.add_argument("--input-dir", type=Path)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--epair-only", action="store_true")
     parser.add_argument("--include-hcorr-only", action="store_true")
@@ -152,8 +168,37 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_arguments()
+def rank_results(results_dir: Path, outdir: Path) -> None:
+    rows = []
+    for output in sorted(results_dir.glob("*.npz")):
+        if not valid_result(output):
+            continue
+        with np.load(output, allow_pickle=False) as data:
+            task = Task(str(data["basis"].item()), float(data["lepairs"]), float(data["r0"]), float(data["cutoff"]))
+        if task.basis == "sr9":
+            continue  # Exact SR3 duplicate retained only for plotting old archives.
+        score = result_metrics(output)
+        rows.append((score, task, output))
+    rows.sort(key=lambda row: ranking_key(row[0]))
+    summary = outdir / "ranking.dat"
+    with summary.open("w") as handle:
+        handle.write("# rank composite_score geometry_failures missing_bound spurious_bound missing_well_penalty spurious_well_penalty rmin_rmse rmin_penalty well_count_mismatch well_position_score well_depth_score emin_rmse map_rmse low_rmse unsafe_score fit_rmse nfit nbound basis lepairs r0 cutoff result\n")
+        for rank, (score, task, output) in enumerate(rows, start=1):
+            handle.write(
+                f"{rank:5d} {score['composite_score']:15.8f} {score['geometry_failures']:9d} {score['missing_bound']:13d} {score['spurious_bound']:14d} {score['missing_well_penalty']:25.8f} {score['spurious_well_penalty']:26.8f} "
+                f"{score['rmin_rmse']:14.8f} {score['rmin_penalty']:12.6f} {score['well_count_mismatch']:19d} {score['well_position_score']:19.6f} {score['well_depth_score']:16.6f} "
+                f"{score['emin_rmse']:14.8f} {score['map_rmse']:13.8f} {score['low_rmse']:13.8f} "
+                f"{score['unsafe_score']:12.6f} {score['fit_rmse']:13.8f} {score['nfit']:6d} {score['nbound']:6d} "
+                f"{task.basis:10s} {task.lepairs:7.3f} {task.r0:7.3f} {task.cutoff:7.3f} {output.name}\n"
+            )
+    print(f"ranking: {len(rows)} models written to {summary}", flush=True)
+
+
+def fit_results(args: argparse.Namespace, results_dir: Path) -> list[tuple[Task, str]]:
+    required = ("section", "h", "lepairs_values", "basis", "r0_values", "cutoff_values", "atom_types", "element_types", "input_dir")
+    missing = [name for name in required if not getattr(args, name)]
+    if missing:
+        raise SystemExit(f"--task fit requires: {', '.join('--' + name.replace('_', '-') for name in missing)}")
     tasks = [
         Task(basis, lepairs, r0, cutoff)
         for basis in values(args.basis, str)
@@ -167,8 +212,6 @@ def main() -> None:
         tasks.append(Task("hcorr", 1.0, 1.0, 5.0))
     if args.include_baseline:
         tasks.append(Task("baseline", 1.0, 1.0, 5.0))
-    results_dir = args.outdir / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
     pending: list[tuple[Task, Path]] = []
     for task in tasks:
         output = results_dir / f"{task_name(task, args.label)}.npz"
@@ -191,29 +234,16 @@ def main() -> None:
                 failures.append((task, str(exc)))
                 print(f"ERROR {completed}/{len(pending)}: {task_name(task, args.label)}\n{exc}", file=sys.stderr, flush=True)
 
-    rows = []
-    for output in sorted(results_dir.glob("*.npz")):
-        if not valid_result(output):
-            continue
-        with np.load(output, allow_pickle=False) as data:
-            task = Task(str(data["basis"].item()), float(data["lepairs"]), float(data["r0"]), float(data["cutoff"]))
-        if task.basis == "sr9":
-            continue  # Exact SR3 duplicate retained only for plotting old archives.
-        score = result_metrics(output)
-        rows.append((score, task, output))
-    rows.sort(key=lambda row: ranking_key(row[0]))
-    summary = args.outdir / "ranking.dat"
-    with summary.open("w") as handle:
-        handle.write("# rank geom_fail missing_bound model_only_wells rmin_rmse_Ang rmin_penalty well_count_mismatch well_position_score well_depth_score emin_rmse_kcal map_rmse_kcal low_rmse_kcal unsafe_score fit_rmse_kcal nfit nbound basis Lepairs R0 cutoff result\n")
-        for rank, (score, task, output) in enumerate(rows, start=1):
-            handle.write(
-                f"{rank:5d} {score['geometry_failures']:9d} {score['missing_bound']:13d} {score['spurious_bound']:14d} "
-                f"{score['rmin_rmse']:14.8f} {score['rmin_penalty']:12.6f} {score['well_count_mismatch']:19d} {score['well_position_score']:19.6f} {score['well_depth_score']:16.6f} "
-                f"{score['emin_rmse']:14.8f} {score['map_rmse']:13.8f} {score['low_rmse']:13.8f} "
-                f"{score['unsafe_score']:12.6f} {score['fit_rmse']:13.8f} {score['nfit']:6d} {score['nbound']:6d} "
-                f"{task.basis:10s} {task.lepairs:7.3f} {task.r0:7.3f} {task.cutoff:7.3f} {output.name}\n"
-            )
-    print(f"ranking: {len(rows)} models written to {summary}", flush=True)
+    return failures
+
+
+def main() -> None:
+    args = parse_arguments()
+    results_dir = args.outdir / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    failures = fit_results(args, results_dir) if args.task in ("fit", "all") else []
+    if args.task in ("rank", "all"):
+        rank_results(results_dir, args.outdir)
     if failures:
         raise SystemExit(f"{len(failures)} task(s) failed; successful results remain cached")
 
