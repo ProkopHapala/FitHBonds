@@ -887,6 +887,47 @@ def exp_weight_func(Erefs, a=1.0, alpha=3.0, Emin0=0.1 ):
     Emin = np.min(Erefs)
     return np.exp( -alpha*(Erefs-Emin)/( np.abs(Emin) + Emin0 ) )*a
 
+def exp_weight_func_new(Erefs, a=1.0, alpha=3.0):
+    """FireCore-style exponential weights relative to a curve minimum.
+
+    This is the production counterpart of ``exp_weight_func()`` above: it
+    does not add ``Emin0`` to the denominator.  A flat zero-energy curve is
+    assigned uniform finite weights rather than producing a division by zero.
+    """
+    Erefs = np.asarray(Erefs, dtype=float)
+    weights = np.zeros_like(Erefs)
+    finite = np.isfinite(Erefs)
+    if not np.any(finite):
+        return weights
+    Emin = np.min(Erefs[finite])
+    scale = np.abs(Emin)
+    if scale <= np.finfo(float).eps:
+        weights[finite] = a
+        return weights
+    arg = -alpha * (Erefs[finite] - Emin) / scale
+    weights[finite] = a * np.exp(np.clip(arg, -700.0, 700.0))
+    return weights
+
+def split_and_weight_curves_new(Erefs, pairs, weight_func=None):
+    """Apply a weight function independently to labelled reference sections.
+
+    ``pairs`` is normally the scan-section label.  This matches FireCore's
+    section-wise exponential weighting while also handling non-finite samples
+    explicitly: they always retain zero weight.
+    """
+    Erefs = np.asarray(Erefs, dtype=float)
+    pairs = np.asarray(pairs)
+    if Erefs.shape != pairs.shape:
+        raise ValueError("Erefs and pairs must have the same shape")
+    weights = np.zeros_like(Erefs)
+    for pair in dict.fromkeys(pairs.astype(str)):
+        mask = pairs.astype(str) == pair
+        if weight_func is None:
+            weights[mask] = np.isfinite(Erefs[mask]).astype(float)
+        else:
+            weights[mask] = weight_func(Erefs[mask])
+    return weights
+
 def genWeights(Erefs, Ecut ):
     mask = Erefs<Ecut
     weights = np.zeros( len(Erefs) )

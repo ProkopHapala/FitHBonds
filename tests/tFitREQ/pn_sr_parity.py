@@ -12,8 +12,8 @@ import numpy as np
 
 
 REPO_DIR = Path(__file__).resolve().parents[2]
-HBOND_DIR = REPO_DIR / "data" / "hbond"
-FIRECORE_DIR = REPO_DIR.parents[2] / "FireCore"
+HBOND_DIR = REPO_DIR.parent / "data"
+FIRECORE_DIR = REPO_DIR.parent / "FireCore"
 sys.path.insert(0, str(FIRECORE_DIR))
 
 from pyBall import FitREQ_PN as fit  # noqa: E402

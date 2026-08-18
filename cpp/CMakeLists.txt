@@ -60,6 +60,14 @@ message(STATUS "BUILD CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 # ==============================
 
 set(COMMON_RESOURCES "${CMAKE_SOURCE_DIR}/common_resources")
+set(FIRECORE_CPP_DIR "${CMAKE_SOURCE_DIR}/../../FireCore/cpp" CACHE PATH
+    "FireCore cpp source tree used by the canonical FitREQ_PN library")
+
+if(NOT EXISTS "${FIRECORE_CPP_DIR}/libs/Molecular/FitREQ_PN_lib.cpp")
+    message(FATAL_ERROR
+        "FitREQ_PN source not found at ${FIRECORE_CPP_DIR}. "
+        "Set -DFIRECORE_CPP_DIR=/path/to/FireCore/cpp")
+endif()
 
 include_directories(
     ${CMAKE_SOURCE_DIR}
@@ -82,13 +90,24 @@ if(WITH_OMP AND OpenMP_CXX_FOUND)
     target_link_libraries(FitREQ_lib PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-# Optional: compile_commands.json for IDE support
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
-    set(_CC_SRC "${CMAKE_BINARY_DIR}/compile_commands.json")
-    set(_CC_DST "${CMAKE_SOURCE_DIR}/compile_commands.json")
-    if(EXISTS ${_CC_DST} OR IS_SYMLINK ${_CC_DST})
-        file(REMOVE ${_CC_DST})
-    endif()
-    execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink ${_CC_SRC} ${_CC_DST})
+# Canonical PN engine.  The legacy FitREQ_lib remains available for the GUI,
+# while headless fitting can migrate incrementally to this shared source.
+add_library(FitREQ_PN_lib SHARED "${FIRECORE_CPP_DIR}/libs/Molecular/FitREQ_PN_lib.cpp")
+target_include_directories(FitREQ_PN_lib BEFORE PRIVATE
+    "${FIRECORE_CPP_DIR}/common"
+    "${FIRECORE_CPP_DIR}/common/math"
+    "${FIRECORE_CPP_DIR}/common/molecular"
+    "${FIRECORE_CPP_DIR}/common/dataStructures"
+)
+set_target_properties(FitREQ_PN_lib PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/Build/libs/Molecular"
+    LINK_FLAGS "-rdynamic"
+)
+
+if(WITH_OMP AND OpenMP_CXX_FOUND)
+    target_link_libraries(FitREQ_PN_lib PUBLIC OpenMP::OpenMP_CXX)
 endif()
+
+# Keep compile_commands.json in the build tree.  Creating a source-tree link
+# made it absolute and stale whenever FitHBonds moved.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)

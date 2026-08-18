@@ -7,10 +7,11 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 inputs_dir="${inputs_dir:-$repo_dir/inputs}"
-hbond_data_dir="$repo_dir/data/hbond"
+hbond_data_dir="$repo_dir/data"
 
 sysname="${sysname:-H2O-H2O}"
 k_morse="${k_morse:-1.7}"
+vdw="${vdw:-morse}"
 h_kind="${h_kind:-1}"
 h_scales="${h_scales:-0.20}"
 # Optional explicit start vector.  Values are signed and space-separated, e.g.
@@ -25,6 +26,8 @@ basis="${basis:-sr1 sr2 sr3 sr4 sr5 sr6 sr7 sr8}"
 r0_values="${r0_values:-0.5 1.0 1.5 2.0}"
 cutoff_values="${cutoff_values:-3.0 5.0}"
 energy_cut="${energy_cut:-5.0}"
+weight_alpha="${weight_alpha:-4.0}"
+weight_amplitude="${weight_amplitude:-1.0}"
 minimum_window="${minimum_window:-1.0}"
 workers="${workers:-2}"
 epair_only="${epair_only:-0}"
@@ -170,9 +173,10 @@ for start_set in "${h_start_sets[@]}"; do
         "${sections[@]}" "${h_args[@]}" "${epair_args[@]}" --fix-h "$gauge_type=$h_scale" \
         --lepairs-values "$lepairs_values" --basis "$basis" \
         --r0-values "$r0_values" --cutoff-values "$cutoff_values" \
-        --label "$label" --outdir "$outdir" --k-morse "$k_morse" \
+        --label "$label" --outdir "$outdir" --k-morse "$k_morse" --vdw "$vdw" \
         --h-kind "$h_kind" \
         --energy-cut "$energy_cut" --minimum-window "$minimum_window" \
+        --weight-alpha "$weight_alpha" --weight-amplitude "$weight_amplitude" \
         --input-dir "$inputs_dir" \
         --atom-types "$hbond_data_dir/AtomTypes.dat" \
         --element-types "$hbond_data_dir/ElementTypes.dat" \

@@ -117,6 +117,31 @@ The active atom-type mapping used by `scripts/run_hbond_varpro_scan.sh` is:
 | `scripts/hbond_scoring.py` | Ranking/scoring helpers used by scan and refinement scripts. |
 | `scripts/plot_hbond_varpro.py` | Renders cached `.npz` results into ranked PNG plots without rerunning fits. |
 
+### Fit Weights
+
+The headless variable-projection fit uses the same section-wise exponential
+weighting function as the FireCore fitting scripts. Each scan section is
+normalized independently to its own DFT minimum:
+
+```text
+w_exp = exp[-alpha (Eref - Emin) / |Emin|]
+```
+
+The numerical controls are `energy_cut`, `weight_alpha`, and
+`weight_amplitude`. Only finite samples satisfying `Eref <= energy_cut` enter
+the fit. Within that set the final weight is
+
+```text
+w = 1 + weight_amplitude * (w_exp - 1)
+```
+
+Thus `weight_amplitude=0` gives uniform selected weights (the historical
+strict-cut behaviour), while the default `weight_amplitude=1` gives the full
+exponential weights. A high `energy_cut` effectively disables the hard cut.
+The Gauss-Newton solve, diagnostic relaxed pair products, and line search all
+use the same weights. The geometry/minline ranking remains deliberately
+separate from this fitting objective.
+
 ### Submitted Holiday Campaign
 
 The submitted cluster campaign is capped at roughly 19,000 Morse fits.  It
@@ -178,9 +203,10 @@ The `.npz` result files written by `hbond_mixing_gn.py` include these key arrays
 section, h_names, h_values, h_initial,
 epair_names, epair_values, epair_initial, epair_factor_terms,
 epair_columns, epair_coefficients,
-reference, baseline, model, fit_mask,
+reference, baseline, model, fit_mask, fit_weights, fit_weighted_rmse,
 sample_section, sample_angle, sample_distance,
 basis, lepairs, r0, cutoff, h_kind, k_morse, energy_cut,
+weight_scheme, weight_alpha, weight_amplitude,
 model_kind, epair_type, host_type, basis_term
 ```
 
@@ -245,6 +271,15 @@ Run only fitting for one system:
 ```bash
 cd /path/to/FitHBonds
 sysname=H2O-H2O workers=16 task=fit task_label=v4 scripts/run_hbond_varpro_scan.sh
+```
+
+Run the same scan with full FireCore-style exponential weights inside `Ecut`:
+
+```bash
+cd /path/to/FitHBonds
+sysname=H2O-H2O workers=16 task=fit task_label=v4 \
+  weight_amplitude=1 weight_alpha=4 energy_cut=5 \
+  scripts/run_hbond_varpro_scan.sh
 ```
 
 Run a custom explicit start vector instead of scalar `h_scales`:

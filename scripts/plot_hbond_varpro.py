@@ -198,6 +198,7 @@ def plot_result(rank: int, path: Path, score: dict[str, str], outdir: Path, inpu
         if "sample_section" in z.files:
             section = z["sample_section"].astype(str); angle = z["sample_angle"]; distance = z["sample_distance"]
             basis = str(z["basis"].item()); lepairs = float(z["lepairs"]); r0 = float(z["r0"]); cutoff = float(z["cutoff"])
+            vdw = str(z["vdw"].item()) if "vdw" in z.files else "morse"
             h_kind = str(z["h_kind"].item()) if "h_kind" in z.files else "1"
             model_kind = str(z["model_kind"].item()) if "model_kind" in z.files else "joint"
             coefficient = z["epair_coefficients"]; etype = z["epair_type"].astype(str); host = z["host_type"].astype(str); term = z["basis_term"]
@@ -209,6 +210,7 @@ def plot_result(rank: int, path: Path, score: dict[str, str], outdir: Path, inpu
             section, angle, distance = input_metadata(input_dir, sections)
             if len(section) != len(reference): raise RuntimeError(f"legacy result/input sample mismatch for {path.name}")
             basis, lepairs, r0, cutoff = legacy_parameters(path)
+            vdw = "morse"
             h_kind = "1"; model_kind = "joint"
             coefficient = np.asarray([]); etype = host = np.asarray([], dtype=str); term = np.asarray([], dtype=int)
             h_names = np.asarray([], dtype=str); h_values = np.asarray([])
@@ -290,12 +292,12 @@ def plot_result(rank: int, path: Path, score: dict[str, str], outdir: Path, inpu
         difference_image = plot_map(axes[row,4], name, a, d, diff[mask], input_dir, lepairs, vmin, vmax, cmap); axes[row,4].set_title(f"{label} | model - DFT")
     fig.colorbar(energy_image, ax=axes[1:,2:], shrink=.7, label="energy / model - DFT (kcal/mol)")
     if model_kind == "baseline":
-        title = "Morse + Coulomb baseline"
+        title = f"{vdw.upper()} + Coulomb baseline"
     elif model_kind == "hcorr":
         title = f"Hcorr H{h_kind}"
     else:
         mode = "Epair-only" if model_kind == "epair" else f"Hcorr H{h_kind} + Epair"
-        title = f"{mode} {basis.upper()}  LEpairs={lepairs:.2f} Ang  R0={r0:.2f} Ang  SRcut={cutoff:.2f} Ang"
+        title = f"{vdw.upper()}  {mode} {basis.upper()}  LEpairs={lepairs:.2f} Ang  R0={r0:.2f} Ang  SRcut={cutoff:.2f} Ang"
     fig.suptitle(f"{short_system_name(path)}  {title}")
     outdir.mkdir(parents=True, exist_ok=True); fig.savefig(outdir / f"rank{rank:03d}__{path.stem}-{suffix}.png", dpi=160); plt.close(fig)
 

@@ -7,7 +7,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 inputs_dir="${inputs_dir:-$repo_dir/inputs}"
-data_dir="$repo_dir/data/hbond"
+data_dir="$repo_dir/data"
 outdir="${outdir:-$repo_dir/work/06-pooled_shared_type_fit}"
 systems="${systems:-C4H3NO2-C4H3NO2 CH2NH-CH2NH H2O-H2O HBr-HBr HCl-HCl HCN-HCN HCONH2-HCONH2 HCOOH-HCOOH HF-HF NH3-NH3}"
 workers="${workers:-2}"

@@ -20,7 +20,7 @@ EV_TO_KCAL = 23.060547831
 REPO_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_DIR))
 
-from pyBall import FitREQ as fit  # noqa: E402
+from pyBall import FitREQ_PN as fit  # noqa: E402
 
 
 def type_names(path: Path) -> list[str]:
@@ -124,13 +124,21 @@ def factorized_model_and_jacobian(phi: np.ndarray, h_pairs: list[tuple[int, int,
     return model, jac
 
 
-def relaxed_pair_products(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]]) -> dict[tuple[int, int], float]:
+def weighted_rmse(residual: np.ndarray, weights: np.ndarray) -> float:
+    weight_sum = float(np.sum(weights))
+    if weight_sum <= 0.0:
+        raise ValueError("sum of fit weights must be positive")
+    return float(np.sqrt(np.sum(weights * residual * residual) / weight_sum))
+
+
+def relaxed_pair_products(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], weights: np.ndarray) -> dict[tuple[int, int], float]:
     """Linear D_ij fit used only as a diagnostic/possible initializer."""
-    coef = np.linalg.lstsq(phi, target, rcond=1e-12)[0]
+    sqrt_weights = np.sqrt(weights)
+    coef = np.linalg.lstsq(phi * sqrt_weights[:, None], target * sqrt_weights, rcond=1e-12)[0]
     return {(ia, ib): float(coef[col]) for col, ia, ib in h_pairs}
 
 
-def fit_factorized(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_terms: list[tuple[int, int, int]], h0: np.ndarray, epair0: np.ndarray, niter: int, fixed: dict[int, float], epair_only: bool) -> tuple[np.ndarray, np.ndarray, float]:
+def fit_factorized(phi: np.ndarray, target: np.ndarray, weights: np.ndarray, h_pairs: list[tuple[int, int, int]], epair_terms: list[tuple[int, int, int]], h0: np.ndarray, epair0: np.ndarray, niter: int, fixed: dict[int, float], epair_only: bool) -> tuple[np.ndarray, np.ndarray, float]:
     h = h0.copy()
     epair = epair0.copy()
     hsigns = np.sign(h)
@@ -139,15 +147,16 @@ def fit_factorized(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int,
         raise ValueError("initial H values must be nonzero so their physical signs are defined")
     free_h = [] if epair_only else [index for index in range(h.size) if index not in fixed]
     free = np.asarray(free_h + [h.size + index for index in range(epair.size)], dtype=int)
+    sqrt_weights = np.sqrt(weights)
 
     for iteration in range(niter):
         model, jac = factorized_model_and_jacobian(phi, h_pairs, epair_terms, h, epair)
         residual = target - model
-        rmse = float(np.sqrt(np.mean(residual * residual)))
+        rmse = weighted_rmse(residual, weights)
 
         step = np.zeros(h.size + epair.size)
         if free.size:
-            step[free] = np.linalg.lstsq(jac[:, free], residual, rcond=1e-12)[0]
+            step[free] = np.linalg.lstsq(jac[:, free] * sqrt_weights[:, None], residual * sqrt_weights, rcond=1e-12)[0]
         accepted = False
         scale = 1.0
         for _ in range(16):
@@ -160,19 +169,19 @@ def fit_factorized(phi: np.ndarray, target: np.ndarray, h_pairs: list[tuple[int,
                 continue
             trial_model, _ = factorized_model_and_jacobian(phi, h_pairs, epair_terms, trial_h, trial_epair)
             trial_residual = target - trial_model
-            trial_rmse = float(np.sqrt(np.mean(trial_residual * trial_residual)))
+            trial_rmse = weighted_rmse(trial_residual, weights)
             if trial_rmse < rmse:
                 h, epair, rmse = trial_h, trial_epair, trial_rmse
                 accepted = True
                 break
             scale *= 0.5
-        print(f"GN {iteration + 1:2d}: RMSE={rmse * EV_TO_KCAL:.6f} kcal/mol step={scale:.3g}" + ("" if accepted else " (stalled)"))
+        print(f"GN {iteration + 1:2d}: weighted RMSE={rmse * EV_TO_KCAL:.6f} kcal/mol step={scale:.3g}" + ("" if accepted else " (stalled)"))
         if not accepted or np.linalg.norm(scale * step) < 1e-10:
             break
 
     model, _ = factorized_model_and_jacobian(phi, h_pairs, epair_terms, h, epair)
     residual = target - model
-    return h, epair, float(np.sqrt(np.mean(residual * residual)))
+    return h, epair, weighted_rmse(residual, weights)
 
 
 def arguments() -> argparse.Namespace:
@@ -184,27 +193,38 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
     parser.add_argument("--lepairs", type=float, default=1.0)
     parser.add_argument("--k-morse", type=float, default=1.7)
+    parser.add_argument("--vdw", choices=("lj12", "lj8", "lj9", "morse", "buck"), default="morse",
+                        help="FireCore real-atom VdW baseline used for the linear fit")
     parser.add_argument("--basis", choices=("poly-exp", "poly-gaussian", "smoothstep", "sr1", "sr2", "sr3", "sr4", "sr5", "sr6", "sr7", "sr8", "hcorr", "baseline"), default="sr2")
     parser.add_argument("--basis-pow", type=int, default=2)
     parser.add_argument("--r0", type=float, default=1.0, help="radial scale/peak position for SR bases")
     parser.add_argument("--cutoff", type=float, default=5.0)
     parser.add_argument("--sr4-m", type=int, default=2)
     parser.add_argument("--sr4-n", type=int, default=2)
-    parser.add_argument("--energy-cut", type=float, default=5.0, help="fit only samples with DFT energy <= this kcal/mol")
+    parser.add_argument("--energy-cut", type=float, default=5.0,
+                        help="fit only samples with DFT energy <= this kcal/mol; use a high value to disable the cut")
+    parser.add_argument("--weight-alpha", type=float, default=4.0,
+                        help="section-wise exponential-weight steepness; alpha=0 gives uniform weights")
+    parser.add_argument("--weight-amplitude", type=float, default=1.0,
+                        help="blend from uniform weights (0) to full section-wise exponential weights (1)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--epair-only", action="store_true", help="omit Hcorr and hold the supplied atomic H values fixed")
     modes.add_argument("--hcorr-only", action="store_true", help="omit Epair corrections and fit only Hcorr")
     modes.add_argument("--baseline-only", action="store_true", help="use the unmodified Morse+Coulomb baseline")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--input-dir", type=Path, default=REPO_DIR / "inputs")
-    parser.add_argument("--atom-types", type=Path, default=REPO_DIR / "data" / "hbond" / "AtomTypes.dat")
-    parser.add_argument("--element-types", type=Path, default=REPO_DIR / "data" / "hbond" / "ElementTypes.dat")
+    parser.add_argument("--atom-types", type=Path, default=REPO_DIR / "data" / "AtomTypes.dat")
+    parser.add_argument("--element-types", type=Path, default=REPO_DIR / "data" / "ElementTypes.dat")
     parser.add_argument("--output", type=Path, help="optional NPZ result file")
     return parser.parse_args()
 
 
 def main() -> None:
     args = arguments()
+    if args.weight_alpha < 0.0:
+        raise SystemExit("--weight-alpha must be non-negative")
+    if not 0.0 <= args.weight_amplitude <= 1.0:
+        raise SystemExit("--weight-amplitude must be between 0 and 1")
     hvalues = parse_h_values(args.h)
     epair_start_values = parse_h_values(args.epair) if args.epair else {}
     fixed_values = parse_h_values(args.fix_h) if args.fix_h else {}
@@ -238,6 +258,7 @@ def main() -> None:
         fit.loadTypes(str(args.element_types), str(args.atom_types))
         fit.loadDOFSelection(str(dofs))
         fit.setGlobalParams(kMorse=args.k_morse, Lepairs=args.lepairs)
+        fit.setLinearVdW({"lj12": 1, "lj8": 2, "lj9": 3, "morse": 4, "buck": 5}[args.vdw])
         nsamples = fit.loadXYZ(str(joined), bAddEpairs=True, bOutXYZ=False)
         if nsamples != len(sample_section):
             raise RuntimeError(f"XYZ metadata/sample mismatch: {len(sample_section)} != {nsamples}")
@@ -291,11 +312,18 @@ def main() -> None:
         phi = np.vstack([fit.evalSamplePhi_HcorrEpair(i, hkind=int(args.h_kind), npar=npar) for i in range(nsamples)])
         base = np.array([fit.evalSampleBaseMorseCoul(i) for i in range(nsamples)])
         target = refs - base
-        fit_mask = np.isfinite(refs) & (refs * EV_TO_KCAL <= args.energy_cut)
+        fit_weights = fit.make_reference_weights(
+            refs, sample_section,
+            energy_cut=args.energy_cut,
+            weight_alpha=args.weight_alpha,
+            weight_amplitude=args.weight_amplitude,
+            ev_to_kcal=EV_TO_KCAL,
+        )
+        fit_mask = fit_weights > 0.0
         if not np.any(fit_mask):
-            raise SystemExit("energy cutoff excluded every sample")
+            raise SystemExit("selected weighting excluded every sample")
 
-        relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs) if h_pairs else {}
+        relaxed = relaxed_pair_products(phi[fit_mask], target[fit_mask], h_pairs, fit_weights[fit_mask]) if h_pairs else {}
         epair0_values: list[float] = []
         used_epair_starts: set[str] = set()
         for name, basis_term in epair_factor_labels:
@@ -314,7 +342,12 @@ def main() -> None:
         if unused_epair_starts:
             raise SystemExit("--epair does not match any active Epair factor: " + ", ".join(unused_epair_starts))
         epair0 = np.asarray(epair0_values)
-        print(f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} columns={npar} epair-factors={len(epair0)}")
+        print(
+            f"samples: total={nsamples} fit={np.count_nonzero(fit_mask)} "
+            f"Ecut={args.energy_cut:g} kcal/mol exp-amplitude={args.weight_amplitude:g} "
+            f"exp-alpha={args.weight_alpha:g} weight-sum={np.sum(fit_weights):.6g} "
+            f"columns={npar} epair-factors={len(epair0)}"
+        )
         if args.baseline_only:
             print("mode: baseline-only (unmodified Morse+Coulomb)")
         elif args.hcorr_only:
@@ -331,9 +364,9 @@ def main() -> None:
 
         if args.baseline_only:
             h, epair = h0, epair0
-            rmse = float(np.sqrt(np.mean(target[fit_mask] ** 2)))
+            rmse = weighted_rmse(target[fit_mask], fit_weights[fit_mask])
         else:
-            h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
+            h, epair, rmse = fit_factorized(phi[fit_mask], target[fit_mask], fit_weights[fit_mask], h_pairs, epair_terms, h0, epair0, args.iterations, fixed, args.epair_only)
         if not (args.epair_only or args.baseline_only):
             print("final H values:")
             for name, value in zip(hvalues, h):
@@ -342,7 +375,7 @@ def main() -> None:
         for (name, basis_term), value in zip(epair_factor_labels, epair):
             suffix = "" if basis_columns == 1 else f"[{basis_term}]"
             print(f"  {name}{suffix} = {value:.10g}")
-        print(f"final fit RMSE: {rmse * EV_TO_KCAL:.6f} kcal/mol")
+        print(f"final weighted fit RMSE: {rmse * EV_TO_KCAL:.6f} kcal/mol")
 
         if args.output:
             args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -355,10 +388,13 @@ def main() -> None:
                                 epair_factor_terms=np.asarray([term for _, term in epair_factor_labels]),
                                 h_initial=h0, epair_initial=epair0,
                                 epair_columns=epair_columns, epair_coefficients=epair_coefficients, reference=refs, baseline=base,
-                                model=model, fit_mask=fit_mask, relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
+                                model=model, fit_mask=fit_mask, fit_weights=fit_weights, fit_weighted_rmse=rmse,
+                                relaxed_pairs=np.asarray(list(relaxed.items()), dtype=object),
                                 sample_section=sample_section, sample_angle=sample_angle, sample_distance=sample_distance,
                                 basis=args.basis, lepairs=args.lepairs, r0=args.r0, cutoff=args.cutoff,
-                                h_kind=args.h_kind, k_morse=args.k_morse, energy_cut=args.energy_cut,
+                                h_kind=args.h_kind, k_morse=args.k_morse, vdw=args.vdw, energy_cut=args.energy_cut,
+                                weight_scheme="cut_exp_blend", weight_alpha=args.weight_alpha,
+                                weight_amplitude=args.weight_amplitude,
                                 model_kind=("baseline" if args.baseline_only else "hcorr" if args.hcorr_only else "epair" if args.epair_only else "joint"),
                                 epair_type=np.asarray([epair_label_by_col[col][0] for col in epair_columns]),
                                 host_type=np.asarray([epair_label_by_col[col][1] for col in epair_columns]),

@@ -45,10 +45,18 @@ def tag_float(value: float) -> str:
     return f"{value:.3f}".replace("-", "m").replace(".", "p")
 
 
-def task_name(task: Task, label: str) -> str:
+def task_name(task: Task, label: str, vdw: str = "morse") -> str:
     return (
-        f"{label}__{task.basis}__L{tag_float(task.lepairs)}"
+        f"{label}__vdW{vdw}__{task.basis}__L{tag_float(task.lepairs)}"
         f"__R{tag_float(task.r0)}__C{tag_float(task.cutoff)}"
+    )
+
+
+def weight_tag(args: argparse.Namespace) -> str:
+    return (
+        f"Ecut{tag_float(args.energy_cut)}"
+        f"__Wamp{tag_float(args.weight_amplitude)}"
+        f"__Walpha{tag_float(args.weight_alpha)}"
     )
 
 
@@ -94,6 +102,7 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         sys.executable, str(DRIVER),
         "--lepairs", str(task.lepairs),
         "--k-morse", str(args.k_morse),
+        "--vdw", args.vdw,
         "--basis", task.basis,
         "--r0", str(task.r0),
         "--cutoff", str(task.cutoff),
@@ -101,6 +110,8 @@ def run_task(task: Task, args: argparse.Namespace, output: Path) -> tuple[Path, 
         "--sr4-n", str(args.sr4_n),
         "--h-kind", str(args.h_kind),
         "--energy-cut", str(args.energy_cut),
+        "--weight-alpha", str(args.weight_alpha),
+        "--weight-amplitude", str(args.weight_amplitude),
         "--iterations", str(args.iterations),
         "--input-dir", str(args.input_dir),
         "--atom-types", str(args.atom_types),
@@ -151,8 +162,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--label", default="scan")
     parser.add_argument("--outdir", type=Path, required=True)
     parser.add_argument("--k-morse", type=float, default=1.7)
+    parser.add_argument("--vdw", choices=("lj12", "lj8", "lj9", "morse", "buck"), default="morse")
     parser.add_argument("--h-kind", choices=("1", "2"), default="1")
     parser.add_argument("--energy-cut", type=float, default=5.0)
+    parser.add_argument("--weight-alpha", type=float, default=4.0)
+    parser.add_argument("--weight-amplitude", type=float, default=1.0)
     parser.add_argument("--minimum-window", type=float, default=1.0)
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--sr4-m", type=int, default=2)
@@ -175,21 +189,22 @@ def rank_results(results_dir: Path, outdir: Path) -> None:
             continue
         with np.load(output, allow_pickle=False) as data:
             task = Task(str(data["basis"].item()), float(data["lepairs"]), float(data["r0"]), float(data["cutoff"]))
+            vdw = str(data["vdw"].item()) if "vdw" in data.files else "morse"
         if task.basis == "sr9":
             continue  # Exact SR3 duplicate retained only for plotting old archives.
         score = result_metrics(output)
-        rows.append((score, task, output))
+        rows.append((score, task, vdw, output))
     rows.sort(key=lambda row: ranking_key(row[0]))
     summary = outdir / "ranking.dat"
     with summary.open("w") as handle:
-        handle.write("# rank composite_score geometry_failures missing_bound spurious_bound missing_well_penalty spurious_well_penalty rmin_rmse rmin_penalty well_count_mismatch well_position_score well_depth_score emin_rmse map_rmse low_rmse unsafe_score fit_rmse nfit nbound basis lepairs r0 cutoff result\n")
-        for rank, (score, task, output) in enumerate(rows, start=1):
+        handle.write("# rank composite_score geometry_failures missing_bound spurious_bound missing_well_penalty spurious_well_penalty rmin_rmse rmin_penalty well_count_mismatch well_position_score well_depth_score emin_rmse map_rmse low_rmse unsafe_score fit_rmse nfit nbound vdw basis lepairs r0 cutoff result\n")
+        for rank, (score, task, vdw, output) in enumerate(rows, start=1):
             handle.write(
                 f"{rank:5d} {score['composite_score']:15.8f} {score['geometry_failures']:9d} {score['missing_bound']:13d} {score['spurious_bound']:14d} {score['missing_well_penalty']:25.8f} {score['spurious_well_penalty']:26.8f} "
                 f"{score['rmin_rmse']:14.8f} {score['rmin_penalty']:12.6f} {score['well_count_mismatch']:19d} {score['well_position_score']:19.6f} {score['well_depth_score']:16.6f} "
                 f"{score['emin_rmse']:14.8f} {score['map_rmse']:13.8f} {score['low_rmse']:13.8f} "
                 f"{score['unsafe_score']:12.6f} {score['fit_rmse']:13.8f} {score['nfit']:6d} {score['nbound']:6d} "
-                f"{task.basis:10s} {task.lepairs:7.3f} {task.r0:7.3f} {task.cutoff:7.3f} {output.name}\n"
+                f"{vdw:6s} {task.basis:10s} {task.lepairs:7.3f} {task.r0:7.3f} {task.cutoff:7.3f} {output.name}\n"
             )
     print(f"ranking: {len(rows)} models written to {summary}", flush=True)
 
@@ -214,7 +229,7 @@ def fit_results(args: argparse.Namespace, results_dir: Path) -> list[tuple[Task,
         tasks.append(Task("baseline", 1.0, 1.0, 5.0))
     pending: list[tuple[Task, Path]] = []
     for task in tasks:
-        output = results_dir / f"{task_name(task, args.label)}.npz"
+        output = results_dir / f"{task_name(task, args.label, args.vdw)}__{weight_tag(args)}.npz"
         if not args.force and valid_result(output):
             continue
         pending.append((task, output))
@@ -232,7 +247,7 @@ def fit_results(args: argparse.Namespace, results_dir: Path) -> list[tuple[Task,
                 print(f"fit {completed}/{len(pending)}: {output.name}", flush=True)
             except Exception as exc:  # keep independent tasks running
                 failures.append((task, str(exc)))
-                print(f"ERROR {completed}/{len(pending)}: {task_name(task, args.label)}\n{exc}", file=sys.stderr, flush=True)
+                print(f"ERROR {completed}/{len(pending)}: {task_name(task, args.label, args.vdw)}\n{exc}", file=sys.stderr, flush=True)
 
     return failures
 
