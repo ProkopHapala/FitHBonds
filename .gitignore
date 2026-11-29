@@ -91,3 +91,6 @@ tests/tFitREQ/wb97m_output/
 *.jpg
 *.jpeg
 *.svg
+
+# Local artifacts & debug outputs (not versioned)
+artifacts/

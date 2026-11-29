@@ -28,6 +28,7 @@ FitHBonds is a scientific software project for fitting H-bond interaction models
 - **Run tests after every change** — never claim code works unless tests run successfully. See skill:`running-tests`.
 - **Foreground execution** — run tests synchronously with full output. Never use background commands or pipes that hide stdout (`| tail`, `| head`). Full stdout must be visible. See skill:`running-tests`.
 - **Test scripts**: `tests/tFitREQ/` — see `tests/tFitREQ/README.md` for per-script descriptions.
+- **Visual presentation** — the user reviews results visually. ALWAYS present every generated plot as a clickable `<ref_file file="/absolute/path/to/plot.png" />` link in the final answer (the user does not know how to open files otherwise). Never report a plot only by its bare path in prose. If the plot lives in a gitignored directory (e.g. `out_flex/`), still link it — the link works in the IDE regardless.
 
 ## Build & Run
 
@@ -50,6 +51,7 @@ FitHBonds is a scientific software project for fitting H-bond interaction models
 - **After implementing**: update `doc/status.md` and relevant debug reports. See skill:`doc-task-summary`.
 - **Debug reports**: `doc/debug_reports/` — one file per debugging session, with problem summary, root causes, fixes, and verification.
 - **Common caveats**: `doc/AGENTS/common_caveates.md` — recurring pitfalls (pyqtgraph axis order, grid shifting, etc.). Read before making GUI changes. See skill:`visual-debugging`.
+- **Plotting conventions**: `doc/AGENTS/plotting_conventions.md` — MANDATORY reading before ANY plot work. Canonical plotting functions live in `pyBall/FitREQ.py` (`plotEWs`, `plot_Epanels_diff`, `slice_and_reshape`); reference usage is `tests/tFitREQ/opt_2D_2.py`. NEVER write ad-hoc plotting, NEVER set manual axis ranges, NEVER deviate from established colorscales/styles. Also documents: `.gitignore` ignores `*.png` repo-wide (plots must be copied to `/tmp` for clickable links), two-plane scan structure, pyBall/FireCore PYTHONPATH shadowing.
 - **Debugging strategy**: `doc/AGENTS/debug_experience_and_stragegy.md` — accumulated debugging experience.
 - **Script index**: `tests/tFitREQ/README.md` — what each script does.
 - **Dedicated doc work**: OKF format, extract/inline workflows. See skill:`doc-audit`.

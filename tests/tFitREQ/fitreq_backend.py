@@ -495,3 +495,296 @@ class FitReqSession:
         Gbase[seq[:, 0], seq[:, 1]] = Ebase[:nmap] - ref_shift
         Gcorr = Gm - Gbase
         return Gm, Gbase, Gcorr
+
+
+# ─── Standardized scan plotting (established conventions from diagnose_fit.py / gui_fitreq_pg.py) ───
+# Conventions: energies seismic with symmetric scale ±1.2·|Emin_ref|; differences seismic symmetric ±dmax;
+# weights magma fixed [0,1]; |error| magma [0,emax]. Polar-native imshow (no Cartesian remapping —
+# griddata produces checkerboard artifacts at the repulsive wall, see plot_epair_profiles.py note).
+
+def scan_colorlims(Gref_kcal):
+    """Canonical symmetric energy color limits from reference grid (kcal/mol): ±1.2·|Emin|."""
+    Emin = float(np.nanmin(Gref_kcal))
+    vmax = abs(Emin) * 1.2
+    return -vmax, vmax
+
+def imshow_scan(ax, G, angles, distances, title, vmin, vmax, cmap='seismic', xlim=(1.4, 8.0), interp='bicubic'):
+    """Canonical polar-native scan panel: x=distance, y=angle, shared color scale."""
+    import matplotlib.pyplot as plt
+    ext = [distances[0], distances[-1], angles[0], angles[-1]]
+    im = ax.imshow(G, extent=ext, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax, aspect='auto', interpolation=interp)
+    ax.set_title(title, fontsize=9)
+    ax.set_xlabel('distance [A]', fontsize=8); ax.set_ylabel('angle [deg]', fontsize=8)
+    if xlim is not None: ax.set_xlim(*xlim)
+    plt.colorbar(im, ax=ax, shrink=0.8)
+    return im
+
+def plot_scan_cuts(ax, angles, distances, grids_labels, cut_angles=(-60, -30, 0, 30, 60), unit='kcal/mol'):
+    """Canonical 1D cuts: energy vs distance at fixed angles. grids_labels = list of (G, label, color, ls).
+    Each angle row plotted in its own panel-row color group; reference usually first."""
+    import matplotlib.pyplot as plt
+    cmap = plt.cm.tab10
+    for ia, acut in enumerate(cut_angles):
+        iang = int(np.argmin(np.abs(angles - acut)))
+        if abs(angles[iang] - acut) > 6.0: continue
+        col = cmap(ia % 10)
+        for G, label, ls, alpha in grids_labels:
+            row = G[iang, :]
+            m = np.isfinite(row)
+            ax.plot(distances[m], row[m], ls, color=col, alpha=alpha, lw=1.5,
+                    label=f'{label} {angles[iang]:+.0f}°' if acut == cut_angles[0] or label == '' else f'{angles[iang]:+.0f}°')
+    ax.axhline(0, color='k', lw=0.5)
+    ax.set_xlabel('distance [A]'); ax.set_ylabel(f'E [{unit}]')
+    ax.tick_params(labelsize=8)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=6, ncol=2)
+
+def plot_scan_comparison(planes_data, fname, suptitle=''):
+    """Canonical scan comparison figure: rows = scenarios, cols = [reference, model, model-ref, |error|].
+    planes_data: list of rows, each = dict(label, Gref, Gmodel, angles, distances) all in kcal/mol.
+    Color scales shared across all rows: energies ±1.2·|Emin_ref| seismic, diffs ±0.5·that, |err| magma."""
+    import matplotlib.pyplot as plt
+    nrows = len(planes_data)
+    vmin, vmax = scan_colorlims(planes_data[0]['Gref'])
+    dmax = vmax * 0.5
+    emax = max(max(float(np.nanmax(np.abs(rr['Gmodel'] - rr['Gref']))) for rr in planes_data), 1e-10)
+    fig, axes = plt.subplots(nrows, 4, figsize=(19, 4.2*nrows))
+    if nrows == 1: axes = axes[None, :]
+    for j, r in enumerate(planes_data):
+        D = r['Gmodel'] - r['Gref']
+        a, d = r['angles'], r['distances']
+        imshow_scan(axes[j, 0], r['Gref'],   a, d, f"{r['label']} — reference [kcal/mol]", vmin, vmax)
+        imshow_scan(axes[j, 1], r['Gmodel'], a, d, f"{r['label']} — model [kcal/mol]", vmin, vmax)
+        imshow_scan(axes[j, 2], D,           a, d, f"model - ref  Σ|err|={np.nansum(np.abs(D)):.1f}", -dmax, dmax)
+        imshow_scan(axes[j, 3], np.abs(D),   a, d, f"|error|", 0.0, emax, cmap='magma')
+    if suptitle: fig.suptitle(suptitle, fontsize=11)
+    plt.tight_layout()
+    plt.savefig(fname, dpi=150)
+    plt.close()
+    print(f"  saved {fname}", flush=True)
+    return fname
+
+
+def plot_stacked_profiles(angles, distances, Gref, Gmodel, Gbase, fname, unit='kcal/mol', rmax=10.0, suptitle=''):
+    """Canonical 1D stacked profiles — matplotlib port of gui_fitreq_pg.py::_update_stacked_1d (GUI tab 2).
+    Left: E(angle) at reference rmin per angle. Right: E(distance) at reference Emin angle.
+    Model decomposed: E_base filled green from zero, E_corr = E_model - E_base stacked orange on top,
+    E_ref blue and E_model red solid lines. Uses REFERENCE rmin column index for all components so
+    that eBase + eCorr == eModel exactly (same trick as GUI). All grids already shifted, in `unit`."""
+    import matplotlib.pyplot as plt
+    Gcorr = Gmodel - Gbase
+    # reference rmin column per angle
+    has_finite = np.any(np.isfinite(Gref), axis=1)
+    ir_min = np.full(Gref.shape[0], -1, dtype=int)
+    ir_min[has_finite] = np.nanargmin(np.where(np.isfinite(Gref), Gref, np.inf), axis=1)[has_finite]
+    valid = ir_min >= 0
+    eR = np.full(len(angles), np.nan); eB = eR.copy(); eC = eR.copy(); eM = eR.copy()
+    eR[valid] = Gref[valid, ir_min[valid]]
+    eB[valid] = Gbase[valid, ir_min[valid]]
+    eC[valid] = Gcorr[valid, ir_min[valid]]
+    eM[valid] = Gmodel[valid, ir_min[valid]]
+    # angle of global reference minimum
+    rR = np.full(len(angles), np.nan); rR[valid] = distances[ir_min[valid]]
+    iang_emin = int(np.nanargmin(eR)) if np.any(np.isfinite(eR)) else 0
+    # distance profiles at Emin angle
+    dm = distances <= rmax
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    ALPHA = 80.0 / 255.0   # exact GUI brush alpha (pg.mkBrush(..., 80))
+    for ax, x, b, c, r_, m_, ttl, xl in [
+            (axes[0], angles,   eB,                  eC,                  eR,           eM,           'E(angle) at rmin — stacked',          'Angle [deg]'),
+            (axes[1], distances[dm], Gbase[iang_emin,:][dm], Gcorr[iang_emin,:][dm], Gref[iang_emin,:][dm], Gmodel[iang_emin,:][dm], 'E(distance) at Emin angle — stacked', 'Distance [Å]')]:
+        bf = np.where(np.isfinite(b), b, 0.0); cf = np.where(np.isfinite(c), c, 0.0)
+        # GUI: both fills use fillLevel=0 (fill to zero), orange drawn over green — NOT band-between
+        ax.fill_between(x, 0, bf, color='#4CAF50', alpha=ALPHA, lw=0)
+        ax.plot(x, bf, color='#4CAF50', lw=1.5, label='E_base (iso)')
+        ax.fill_between(x, 0, bf+cf, color='#FF9800', alpha=ALPHA, lw=0)
+        ax.plot(x, bf+cf, color='#FF9800', lw=1.5, label='E_corr (epair)')
+        ax.plot(x, r_, color='#2196F3', lw=2, label='E_ref (DFT)')
+        ax.plot(x, m_, color='#F44336', lw=2, label='E_model')
+        ax.set_title(ttl); ax.set_xlabel(xl); ax.set_ylabel(f'E [{unit}]')
+        ax.legend(fontsize=8); ax.grid(alpha=0.3)   # GUI: showGrid(x=True,y=True,alpha=0.3), addLegend
+    if suptitle: fig.suptitle(suptitle, fontsize=11)
+    plt.tight_layout()
+    plt.savefig(fname, dpi=150)
+    plt.close()
+    print(f"  saved {fname}", flush=True)
+    return fname
+
+def plot_profile_comparison(angles, distances, Gref, scenarios, fname, unit='kcal/mol', rmax=10.0, suptitle=''):
+    """Multi-scenario variant of the canonical 1D profiles (plot_stacked_profiles / GUI tab 2):
+    SAME extraction logic (E(angle) at reference-rmin column, E(distance) at reference Emin angle,
+    masked to rmax) but multiple scenario lines in one plot instead of stacked fills.
+    scenarios = list of (Gmodel, label, color); reference always blue #2196F3 width 2.
+    All grids already shifted, in `unit`. No manual axis ranges (autoscale like GUI)."""
+    import matplotlib.pyplot as plt
+    has_finite = np.any(np.isfinite(Gref), axis=1)
+    ir_min = np.full(Gref.shape[0], -1, dtype=int)
+    ir_min[has_finite] = np.nanargmin(np.where(np.isfinite(Gref), Gref, np.inf), axis=1)[has_finite]
+    valid = ir_min >= 0
+    eR = np.full(len(angles), np.nan)
+    eR[valid] = Gref[valid, ir_min[valid]]
+    iang_emin = int(np.nanargmin(eR)) if np.any(np.isfinite(eR)) else 0
+    dm = distances <= rmax
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    lss = ['-', '--', '-.', ':']   # distinct linestyles per scenario so overlapping curves stay distinguishable
+    for ax, ttl, xl in [(axes[0], 'E(angle) at rmin', 'Angle [deg]'), (axes[1], 'E(distance) at Emin angle', 'Distance [Å]')]:
+        if ax is axes[0]:
+            ax.plot(angles, eR, color='#2196F3', lw=2.5, label='E_ref (DFT)')
+            for isc, (Gm, lbl, col) in enumerate(scenarios):
+                eM = np.full(len(angles), np.nan)
+                eM[valid] = Gm[valid, ir_min[valid]]
+                ax.plot(angles, eM, color=col, lw=1.8, ls=lss[isc % len(lss)], label=lbl)
+        else:
+            ax.plot(distances[dm], Gref[iang_emin, :][dm], color='#2196F3', lw=2.5, label='E_ref (DFT)')
+            for isc, (Gm, lbl, col) in enumerate(scenarios):
+                ax.plot(distances[dm], Gm[iang_emin, :][dm], color=col, lw=1.8, ls=lss[isc % len(lss)], label=lbl)
+        ax.set_title(ttl); ax.set_xlabel(xl); ax.set_ylabel(f'E [{unit}]')
+        ax.legend(fontsize=8); ax.grid(alpha=0.3)
+    if suptitle: fig.suptitle(suptitle, fontsize=11)
+    plt.tight_layout()
+    plt.savefig(fname, dpi=150)
+    plt.close()
+    print(f"  saved {fname}", flush=True)
+    return fname
+
+def plot_min_lines(angles, distances, grids_labels, fname, unit='kcal/mol', suptitle=''):
+    """Canonical min-line plots — matplotlib port of gui_fitreq_pg.py tab-1 bottom plots.
+    grids_labels = list of (G, label, color). Left: rmin(angle), right: emin(angle)."""
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
+    for G, label, col in grids_labels:
+        rR, eR = extract_min_curves(angles, distances, G)
+        axes[0].plot(angles, rR, color=col, lw=2, label=label)
+        axes[1].plot(angles, eR, color=col, lw=2, label=label)
+    axes[0].set_title('rmin(angle)'); axes[0].set_xlabel('Angle [deg]'); axes[0].set_ylabel('r [Å]')
+    axes[1].set_title('emin(angle)'); axes[1].set_xlabel('Angle [deg]'); axes[1].set_ylabel(f'E [{unit}]')
+    for ax in axes: ax.legend(fontsize=8); ax.grid(alpha=0.3)
+    if suptitle: fig.suptitle(suptitle, fontsize=11)
+    plt.tight_layout()
+    plt.savefig(fname, dpi=150)
+    plt.close()
+    print(f"  saved {fname}", flush=True)
+    return fname
+
+# ─── Shared scan-structure + flexible-epair fit helpers (used by plot_epair_profiles.py, hooklaw_vs_newton.py) ───
+
+def parse_scan_planes(fname):
+    """Parse scan comments: per-sample plane ('y'/'z'), distance x0, angle. Returns dict per plane:
+    {'angles': sorted unique, 'distances': sorted unique, 'idx': int array [nang, ndist] of sample indices (-1=missing)}.
+    IMPORTANT: the packed xyz contains TWO independent scans (z-rotation, y-rotation) — never mix them into one grid."""
+    hdr_re = re.compile(r"x0\s+([0-9.]+)\s+([yz])\s+(-?[0-9.]+)")
+    planes = {'y': {'samp': []}, 'z': {'samp': []}}
+    with open(fname) as f:
+        isamp = -1
+        for line in f:
+            if not line.startswith('#'): continue
+            m = hdr_re.search(line)
+            if not m: continue
+            isamp += 1
+            x0, plane, ang = float(m.group(1)), m.group(2), float(m.group(3))
+            planes[plane]['samp'].append((isamp, x0, ang))
+    out = {}
+    for plane, d in planes.items():
+        if not d['samp']: continue
+        arr = d['samp']
+        angles = np.array(sorted(set(a for _, _, a in arr)))
+        dists  = np.array(sorted(set(x for _, x, _ in arr)))
+        idx = np.full((len(angles), len(dists)), -1, dtype=int)
+        amap = {a: i for i, a in enumerate(angles)}
+        dmap = {x: i for i, x in enumerate(dists)}
+        for isamp, x0, ang in arr:
+            idx[amap[ang], dmap[x0]] = isamp
+        out[plane] = {'angles': angles, 'distances': dists, 'idx': idx}
+    return out
+
+def scan_plane_seqs(fname):
+    """Per-plane sample sequences in FILE ORDER (plane blocks are contiguous): {plane: [(isamp, x0, ang), ...]}."""
+    hdr_re = re.compile(r"x0\s+([0-9.]+)\s+([yz])\s+(-?[0-9.]+)")
+    seqs = {}
+    with open(fname) as f:
+        isamp = -1
+        for line in f:
+            if not line.startswith('#'): continue
+            m = hdr_re.search(line)
+            if not m: continue
+            isamp += 1
+            seqs.setdefault(m.group(2), []).append((isamp, float(m.group(1)), float(m.group(3))))
+    return seqs
+
+def to_grid(Es, plane):
+    """Map per-sample energies to the plane's [angle, distance] grid (NaN where no sample)."""
+    G = np.full(plane['idx'].shape, np.nan)
+    m = plane['idx'] >= 0
+    G[m] = Es[plane['idx'][m]]
+    return G
+
+def solve_epair_coefs(fit, npow):
+    """Solve streamed normal equations and apply epair SR coefficients to typeREQs.
+    Returns {epair_type: coefs}. Averages coefficient blocks over all pairs sharing the epair type."""
+    from linear_fit import linear_solve
+    ATWA, ATWb, sumWB2 = fit.buildNormalEqs_Epair()
+    x = linear_solve(ATWA, ATWb)['x']
+    mapping = fit.getPairFitsMapping()
+    epair_types = set()
+    for te, ta, col in mapping:
+        for t in (te, ta):
+            nm = fit.getAtomTypeName(t)
+            if nm.startswith('E'): epair_types.add(t)
+    te_cols = {}
+    for te, ta, col in mapping:
+        et = te if te in epair_types else (ta if ta in epair_types else None)
+        if et is None: continue
+        te_cols.setdefault(et, []).append(col)
+    tr = fit.typeREQs
+    coefs_out = {}
+    for te, cols in te_cols.items():
+        coefs = np.zeros(npow)
+        for c in cols: coefs += x[c:c+npow]
+        coefs /= len(cols)
+        v = list(tr[te]); v[:4] = coefs[:4]; tr[te] = v
+        coefs_out[te] = coefs.copy()
+    return coefs_out
+
+def set_epair_coefs(fit, coefs):
+    """Write epair SR coefficients back into typeREQs (inverse of solve_epair_coefs apply)."""
+    tr = fit.typeREQs
+    for te, c in coefs.items():
+        v = list(tr[te]); v[:4] = c[:4]; tr[te] = v
+
+def eval_all_Es(fit):
+    """Per-sample full model energies with current coefficients/displacements (serial path, as GUI)."""
+    _, Es, _ = fit.getEs(bOmp=False, bDOFtoTypes=False, bEs=True, bFs=False)
+    return np.array(Es, dtype=float)
+
+def plot_profile_shifts(angles, distances, Gref, shift_sets, fname, unit='kcal/mol', rmax=10.0, suptitle=''):
+    """Shift-profile variant of the canonical 1D profiles: same extraction logic as plot_profile_comparison
+    (reference-rmin column for angular, reference Emin-angle row for radial) but plots ENERGY DIFFERENCES
+    (e.g. E_Hook - E_rigid, E_Newton - E_rigid, E_Hook - E_Newton) so small shifts stay visible.
+    shift_sets = list of (Gdiff, label, color, linestyle) with Gdiff already in `unit`."""
+    import matplotlib.pyplot as plt
+    has_finite = np.any(np.isfinite(Gref), axis=1)
+    ir_min = np.full(Gref.shape[0], -1, dtype=int)
+    ir_min[has_finite] = np.nanargmin(np.where(np.isfinite(Gref), Gref, np.inf), axis=1)[has_finite]
+    valid = ir_min >= 0
+    eR = np.full(len(angles), np.nan)
+    eR[valid] = Gref[valid, ir_min[valid]]
+    iang_emin = int(np.nanargmin(eR)) if np.any(np.isfinite(eR)) else 0
+    dm = distances <= rmax
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    for ax, ttl, xl in [(axes[0], 'shift(angle) at rmin', 'Angle [deg]'), (axes[1], 'shift(distance) at Emin angle', 'Distance [Å]')]:
+        for Gd, lbl, col, ls in shift_sets:
+            if ax is axes[0]:
+                eD = np.full(len(angles), np.nan)
+                eD[valid] = Gd[valid, ir_min[valid]]
+                ax.plot(angles, eD, color=col, lw=1.8, ls=ls, label=lbl)
+            else:
+                ax.plot(distances[dm], Gd[iang_emin, :][dm], color=col, lw=1.8, ls=ls, label=lbl)
+        ax.axhline(0, color='k', lw=0.5)
+        ax.set_title(ttl); ax.set_xlabel(xl); ax.set_ylabel(f'ΔE [{unit}]')
+        ax.legend(fontsize=8); ax.grid(alpha=0.3)
+    if suptitle: fig.suptitle(suptitle, fontsize=11)
+    plt.tight_layout()
+    plt.savefig(fname, dpi=150)
+    plt.close()
+    print(f"  saved {fname}", flush=True)
+    return fname

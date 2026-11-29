@@ -50,7 +50,7 @@ Test scripts, GUI, and library code for fitting H-bond interaction parameters (M
 ## Legacy / Standalone Optimization
 
 - **opt_mini.py** — CPU-only optimization with matplotlib visualization. Blocks on `plt.show()`. Uses `input_2CH2NH.xyz` and `dofSelection_CH2NH_LJ.dat` (not in repo)
-- **opt_2D_2.py** — 2D optimization with reference data from external path. Blocks on `plt.show()`. Needs `ref_path` directory
+- **opt_2D_2.py** — **REFERENCE EXAMPLE of the canonical plotting pipeline** (NOT legacy in that respect): shows end-to-end usage of `fit.plotEWs()`, `fit.mark_molecule_blocks()` + `fit.slice_and_reshape()` + `fit.plot_Epanels_diff()` from `pyBall/FitREQ.py`. Read this before writing any fit-result plotting — see `doc/AGENTS/plotting_conventions.md`. Otherwise: 2D optimization with reference data from external path, blocks on `plt.show()`, needs `ref_path` directory
 - **split_scan_imshow_new.py** — Splits multi-sample XYZ scan files into 2D grids and visualizes with matplotlib imshow. Data preprocessing / visualization tool
 - **add_charges.py** — Utility to add RESP charges to XYZ files for halogen-bond systems (HF, HCl, HBr). Modifies atom type parameters
 

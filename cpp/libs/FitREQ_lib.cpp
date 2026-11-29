@@ -386,4 +386,64 @@ void init_buffers(){
     //printBuffNames();
 }
 
+// ══════════ Flexible epair relaxation (doc/plans/flexible_epairs_hessian_plan.md) ══════════
+
+/// @brief Set per-type epair stiffness (kpar,kperp) [eV/A^2]. k<=0 => epair type stays rigid.
+void setEpairStiffness( int ityp, double kpar, double kperp ){
+    if( ityp<0 || ityp>=(int)W.typeKep.size() ){ printf("ERROR setEpairStiffness: ityp=%i out of range (ntype=%i)\n", ityp, (int)W.typeKep.size()); abort(); }
+    W.typeKep[ityp] = Vec2d{ kpar, kperp };
+}
+
+/// @brief Number of epairs in sample isamp (0 if none)
+int getNEpairsSample( int isamp ){
+    if( isamp<0 || isamp>=(int)W.samples.size() ){ printf("ERROR getNEpairsSample: isamp=%i out of range\n", isamp); abort(); }
+    AddedData* ad = (AddedData*)W.samples[isamp]->userData;
+    return ad ? ad->nep : 0;
+}
+
+/// @brief Relax all epairs (OpenMP over samples). stats5: [nbatch*5] iters,maxresidual,mincurv,max|d|,status. Returns nfail (samples with nonzero status).
+int relaxEpairs( int niter, double dmax, double tolF, double* stats5 ){
+    return W.relaxEpairs( niter, dmax, tolF, stats5 );
+}
+
+/// @brief Reset all epair displacements to rigid
+void clearEpairRelax(){ W.clearEpairRelax(); }
+
+/// @brief Force [nep*3] and interaction Hessian [nep*9] for all epairs of one sample (diagnostics/FD verification)
+void evalEpairForcesHessian( int isamp, double* Fep, double* Hep ){
+    W.evalEpairForcesHessian( isamp, (Vec3d*)Fep, (Mat3d*)Hep );
+}
+
+/// @brief Copy current epair displacements [nep*3] out (zeros if rigid)
+void getEpairDpos( int isamp, double* out ){
+    Atoms* atoms = W.samples[isamp];
+    AddedData* ad = (AddedData*)atoms->userData;
+    for(int e=0; e<ad->nep; e++){
+        Vec3d v = ad->dpos ? ad->dpos[e] : Vec3d{0.0,0.0,0.0};
+        out[e*3]=v.x; out[e*3+1]=v.y; out[e*3+2]=v.z;
+    }
+}
+
+/// @brief Set epair displacements [nep*3] (allocates if needed) — for FD verification and warm starts
+void setEpairDpos( int isamp, double* in ){
+    Atoms* atoms = W.samples[isamp];
+    AddedData* ad = (AddedData*)atoms->userData;
+    if( !ad->dpos ){ ad->dpos = new Vec3d[ad->nep]; }
+    for(int e=0; e<ad->nep; e++){
+        ad->dpos[e].set( in[e*3], in[e*3+1], in[e*3+2] );
+    }
+}
+
+/// @brief Elastic restraint energy of one sample (diagnostic)
+double evalEpairElastic( int isamp ){
+    return W.evalEpairElastic( W.samples[isamp] );
+}
+
+/// @brief Full model energy of one sample with current parameters/positions (for FD verification)
+double evalSampleEnergy( int isamp ){
+    Atoms* atoms = W.samples[isamp];
+    std::vector<Quat4d> fREQs( atoms->natoms, Quat4dZero );
+    return W.evalSample( isamp, atoms, 1.0, fREQs.data() );
+}
+
 } // extern "C"

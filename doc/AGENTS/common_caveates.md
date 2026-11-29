@@ -2,6 +2,8 @@
 
 Recurring mistakes and their correct solutions. Read this BEFORE making changes.
 
+**For ANY plotting work, read `doc/AGENTS/plotting_conventions.md` FIRST** — canonical plotting functions, scan data format caveats (two-plane structure), and the repo-wide `*.png` gitignore trap are documented there.
+
 ---
 
 ## 0. pyqtgraph General Peculiarities (READ FIRST)

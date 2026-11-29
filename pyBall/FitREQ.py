@@ -262,6 +262,94 @@ def getPairFitsMapping():
     col = np.zeros(n, dtype=np.int32)
     lib.getPairFitsMapping(te.ctypes.data_as(c_int_p), ta.ctypes.data_as(c_int_p), col.ctypes.data_as(c_int_p))
     return list(zip(te.tolist(), ta.tolist(), col.tolist()))
+
+# ══════════ Flexible epair relaxation (doc/plans/flexible_epairs_hessian_plan.md) ══════════
+
+# void setEpairStiffness(int ityp, double kpar, double kperp)
+lib.setEpairStiffness.argtypes = [c_int, c_double, c_double]
+lib.setEpairStiffness.restype  = None
+def setEpairStiffness(ityp, kpar, kperp):
+    """Set per-type epair stiffness (kpar,kperp) [eV/A^2]. k<=0 => epair type stays rigid."""
+    lib.setEpairStiffness(ityp, kpar, kperp)
+
+def setEpairStiffnessByName(name, kpar, kperp, ntype_max=128):
+    """Set stiffness for an epair type by atom-type name (e.g. 'E', 'E_h')."""
+    for ityp in range(ntype_max):
+        if getAtomTypeName(ityp) == name:
+            lib.setEpairStiffness(ityp, kpar, kperp)
+            return ityp
+    raise ValueError(f"setEpairStiffnessByName: atom type '{name}' not found")
+
+# int getNEpairsSample(int isamp)
+lib.getNEpairsSample.argtypes = [c_int]
+lib.getNEpairsSample.restype  = c_int
+def getNEpairsSample(isamp):
+    return lib.getNEpairsSample(isamp)
+
+# int relaxEpairs(int niter, double dmax, double tolF, double* stats5)
+lib.relaxEpairs.argtypes = [c_int, c_double, c_double, c_double_p]
+lib.relaxEpairs.restype  = c_int
+def relaxEpairs(niter=10, dmax=0.3, tolF=1e-6, bRaiseOnFail=False):
+    """Relax all epairs (Newton per epair, OpenMP over samples).
+    Returns (stats[nbatch,5], nfail). stats columns: iters, maxresidual, mincurv, max|d|, status.
+    status bitmask: 0=converged, 1=iteration limit, 2=negative curvature, 4=reverted to rigid."""
+    stats = np.zeros((nbatch, 5))
+    nfail = lib.relaxEpairs(niter, dmax, tolF, _np_as(stats, c_double_p))
+    if nfail > 0:
+        bad = np.nonzero(stats[:, 4] != 0)[0]
+        msg = f"relaxEpairs: {nfail}/{nbatch} samples with nonzero status; first bad samples: {bad[:10].tolist()} statuses {stats[bad[:10], 4].tolist()}"
+        if bRaiseOnFail: raise RuntimeError(msg)
+        print("WARNING " + msg, flush=True)
+    return stats, nfail
+
+# void clearEpairRelax()
+lib.clearEpairRelax.argtypes = []
+lib.clearEpairRelax.restype  = None
+def clearEpairRelax():
+    """Reset all epair displacements to rigid."""
+    lib.clearEpairRelax()
+
+# void evalEpairForcesHessian(int isamp, double* Fep, double* Hep)
+lib.evalEpairForcesHessian.argtypes = [c_int, c_double_p, c_double_p]
+lib.evalEpairForcesHessian.restype  = None
+def evalEpairForcesHessian(isamp):
+    """Force [nep,3] and interaction Hessian [nep,3,3] for all epairs of one sample."""
+    nep = lib.getNEpairsSample(isamp)
+    Fep = np.zeros((nep, 3))
+    Hep = np.zeros((nep, 3, 3))
+    lib.evalEpairForcesHessian(isamp, _np_as(Fep, c_double_p), _np_as(Hep, c_double_p))
+    return Fep, Hep
+
+# void getEpairDpos(int isamp, double* out) / setEpairDpos(int isamp, double* in)
+lib.getEpairDpos.argtypes = [c_int, c_double_p]
+lib.getEpairDpos.restype  = None
+lib.setEpairDpos.argtypes = [c_int, c_double_p]
+lib.setEpairDpos.restype  = None
+def getEpairDpos(isamp):
+    """Current epair displacements [nep,3] of one sample (zeros if rigid)."""
+    nep = lib.getNEpairsSample(isamp)
+    out = np.zeros((nep, 3))
+    lib.getEpairDpos(isamp, _np_as(out, c_double_p))
+    return out
+
+def setEpairDpos(isamp, dpos):
+    """Set epair displacements [nep,3] of one sample — FD verification / warm starts."""
+    dpos = np.ascontiguousarray(dpos, dtype=np.float64)
+    lib.setEpairDpos(isamp, _np_as(dpos, c_double_p))
+
+# double evalEpairElastic(int isamp)
+lib.evalEpairElastic.argtypes = [c_int]
+lib.evalEpairElastic.restype  = c_double
+def evalEpairElastic(isamp):
+    """Elastic restraint energy of one sample (diagnostic)."""
+    return lib.evalEpairElastic(isamp)
+
+# double evalSampleEnergy(int isamp)
+lib.evalSampleEnergy.argtypes = [c_int]
+lib.evalSampleEnergy.restype  = c_double
+def evalSampleEnergy(isamp):
+    """Full model energy of one sample with current parameters/positions (FD verification)."""
+    return lib.evalSampleEnergy(isamp)
     
 # double run( int ialg, int iparallel, int nstep, double Fmax, double dt, double max_step, double damping, bool bClamp ){
 lib.run.argtypes  = [c_int, c_int, c_int, c_double, c_double, c_double, c_double, c_bool]

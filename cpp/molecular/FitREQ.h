@@ -132,6 +132,7 @@ struct AddedData{
     Vec2i* bs   =0;      // bonds between electron pairs and host atoms  (host_atom_index, epair_index)
     Vec3d* dirs =0;      // directions of electron pairs
     int*   host = 0;       // [natoms]  Index of host atom for electron pairs (-1 for non-electron-pair atoms)
+    Vec3d* dpos = 0;       // [nep] epair displacement δ from rigid anchor (flexible-epair relaxation); null => rigid
 
     // New members for H-bond optimization
     double  Emodel0     = NAN;     // Static model energy without H-bond corrections
@@ -312,6 +313,7 @@ class FitREQ { public:
     struct PairFit{ int epairCol=-1; };
     std::vector<PairFit> pairFits;
     int nPairCols = 0; ///< total number of linear correction columns across all type pairs
+    std::vector<Vec2d> typeKep;   ///< [ntype] per-epair-type stiffness (kpar,kperp) [eV/A^2] in the epair local frame; k<=0 => epair stays rigid (not relaxed)
 
     // parameters
     int    iWeightModel    = 1;    // weight of model energy 1=linear, 2=cubic_smooth_step  
@@ -456,6 +458,7 @@ void reallocTypeParams(int ntype_) {
     _realloc0( typeKreg_low,   ntype_, Quat4dZero );
     _realloc0( typeKreg,       ntype_, Quat4dZero );
     _realloc0( typeKreg_high,  ntype_, Quat4dZero );
+    typeKep.assign( ntype_, Vec2d{0.0,0.0} );  // (kpar,kperp)=0 => epair not flexible (rigid)
 }
 
 void reduce_sample_fdofs(){
@@ -1128,6 +1131,7 @@ void fillTempArrays( const Atoms* atoms, Vec3d* apos, double* Qs  )const{
             double lep = Lepairs;
             if( bEpairDistByType ){ lep = typeREQs[atoms->atypes[iE]].w; }
             apos[iE] = apos[iX] + ad->dirs[j] * lep;  // We move the electron pair to proper distance from the atom
+            if( ad->dpos ) apos[iE].add( ad->dpos[j] );  // flexible-epair relaxation displacement (null => rigid, bit-identical legacy behaviour)
             //isEp[iE] = 1;
         }
     }
@@ -1308,6 +1312,7 @@ double evalSampleBaseAtoms(int isamp)const{
             }
         }
     }
+    E += evalEpairElastic( atoms );  // 0 when rigid (dpos==null); keeps Emodel = Ebase + phi^T x consistent
     return E;
 }
 
@@ -1399,6 +1404,321 @@ void evalSampleCorrectionPhi_Epair(int isamp, double* phi, int npar){
     evalSampleCorrectionPhi(isamp, phi, npar);
 }
 
+// ════════════════════════════════════════════════════════════════
+// Flexible epair relaxation (Hessian-aware fitting)
+// ════════════════════════════════════════════════════════════════
+/// Design: doc/plans/flexible_epairs_hessian_plan.md (§9). Neutral epairs, no epair-epair
+/// interactions => each epair is an independent 3D minimization against the fixed real atoms
+/// of the opposing fragment. Stiffness per epair type: typeKep[ityp]=(kpar,kperp) in the frame
+/// of the rigid anchor direction dirs[j];  K = kpar d dᵀ + kperp (I - d dᵀ).
+/// k<=0 means the epair type is not flexible (stays at rigid anchor).
+
+/// @brief Elastic restraint energy ½ Σ_e δᵀ K_e δ for one sample (0 if rigid / no dpos).
+/// Added symmetrically in evalSample AND evalSampleBaseAtoms so Emodel = Ebase + phi^T x survives.
+double evalEpairElastic( const Atoms* atoms )const{
+    if( !bEpairs ) return 0.0;
+    const AddedData* ad = (const AddedData*)atoms->userData;
+    if( !ad || !ad->dpos ) return 0.0;
+    double E = 0.0;
+    for(int j=0; j<ad->nep; j++){
+        const int iE = ad->bs[j].y;
+        const Vec2d kk = typeKep[atoms->atypes[iE]];
+        if( kk.x<=0.0 || kk.y<=0.0 ) continue;
+        const Vec3d& dp = ad->dpos[j];
+        const Vec3d& d  = ad->dirs[j];
+        const double dpar = dp.dot(d);
+        const double d2   = dp.norm2();
+        E += 0.5*( kk.x*dpar*dpar + kk.y*(d2 - dpar*dpar) );
+    }
+    return E;
+}
+
+/// @brief Energy of one epair against the real atoms of the opposing fragment (SR + Coulomb).
+/// Position of the epair is given explicitly (anchor + δ); everything else fixed.
+/// Uses the same softened distance as the model. No Morse (epairs never have it), no epair-epair terms.
+/// @param pep    epair position
+/// @param coefs  SR coefficient array of the epair type (typeREQs[te].array)
+/// @param Qep    effective charge of the epair (0 in the default neutral model)
+/// @param nj,j0  index range of opposing fragment
+/// @param types,apos,Qs  per-atom arrays from fillTempArrays
+/// @param host   [natoms] host index array (to skip epairs in the opposing fragment)
+/// @param V1,V2  optional outputs: accumulated first and second radial derivatives Σ dV/ds, Σ d²V/ds² ... NOT used (kept for debugging)
+double evalEpairSiteEnergy( const Vec3d& pep, const double* coefs, double Qep, int j0, int nj, const int* types, const Vec3d* apos, const double* Qs, const int* host )const{
+    double E = 0.0;
+    double zero_check[4] = {0,0,0,0}; (void)zero_check;
+    for(int jj=0; jj<nj; jj++){
+        const int j = j0+jj;
+        if( host[j]>=0 ) continue;  // opposing epairs never interact (design goal: no epair-epair coupling)
+        const Vec3d d = pep - apos[j];
+        const double s  = sqrt( d.norm2() + r_safe*r_safe );
+        // SR correction
+        double dEdcoef[4] = {0,0,0,0};
+        E += getEpairSR( s, coefs, 0.0, dEdcoef );
+        // Coulomb (zero for neutral epairs)
+        if( Qep!=0.0 ) E += Qep*Qs[j]*COULOMB_CONST/s;
+    }
+    return E;
+}
+
+/// @brief Force and interaction Hessian for one epair, from the opposing fragment's real atoms.
+/// Accumulates F (force on epair, i.e. -∂E/∂p_ep) and H_intra = ∂²E/∂p² (3x3, symmetric).
+/// For pair displacement d = p_ep - p_atom, s = sqrt(d²+eps²), pair energy V(s):
+///   grad = (V'/s) d ;  Hess = (V'/s) I + (V'' - V'/s) ddᵀ/s² ;  F = -grad.
+/// At exact overlap the softened gradient is zero and the Hessian is finite and isotropic (V'(eps)/eps).
+void evalEpairSiteForceHessian( const Vec3d& pep, const double* coefs, double Qep, int j0, int nj, const int* types, const Vec3d* apos, const double* Qs, const int* host, Vec3d& F, Mat3d& H )const{
+    F.set(0.0,0.0,0.0);
+    H.set(0.0);
+    for(int jj=0; jj<nj; jj++){
+        const int j = j0+jj;
+        if( host[j]>=0 ) continue;
+        const Vec3d d = pep - apos[j];
+        const double s2 = d.norm2() + r_safe*r_safe;
+        const double s  = sqrt( s2 );
+        // --- radial derivatives of pair energy V(s) ---
+        double dEdcoef[4] = {0,0,0,0};
+        double Vsr1 = 0.0, Vsr2 = 0.0;
+        getEpairSR( s, coefs, 0.0, dEdcoef, &Vsr1, &Vsr2 );
+        double V1 = Vsr1, V2 = Vsr2;
+        if( Qep!=0.0 ){  // Coulomb V = Q/s => V' = -Q/s², V'' = 2Q/s³
+            const double Q = Qep*Qs[j]*COULOMB_CONST;
+            const double is = 1.0/s;
+            V1 += -Q*is*is;
+            V2 +=  2.0*Q*is*is*is;
+        }
+        // --- Cartesian gradient and Hessian ---
+        const double a  = V1/s;               // isotropic coefficient
+        const double b  = (V2 - a)/s2;        // outer-product coefficient
+        F.add_mul( d, -a );                   // F = -grad = -(V'/s) d  (outer-product part is along d, included below)
+        // full Hessian contribution: a*I + b*ddᵀ ; note the force is -a*d exactly (the b-term in grad is zero since grad=(V'/s)d is purely radial)
+        H.xx += a + b*d.x*d.x;  H.xy += b*d.x*d.y;  H.xz += b*d.x*d.z;
+        H.yx += b*d.y*d.x;      H.yy += a + b*d.y*d.y;  H.yz += b*d.y*d.z;
+        H.zx += b*d.z*d.x;      H.zy += b*d.z*d.y;      H.zz += a + b*d.z*d.z;
+    }
+}
+
+/// @brief Force+Hessian for ALL epairs of one sample (both fragments), for diagnostics and FD verification.
+/// Output arrays must have room for ad->nep entries. Positions include current dpos (via fillTempArrays).
+void evalEpairForcesHessian( int isamp, Vec3d* Fep, Mat3d* Hep )const{
+    const Atoms* atoms = samples[isamp];
+    const AddedData* ad = (const AddedData*)atoms->userData;
+    if( epairBasisType<=0 ){ printf("ERROR evalEpairForcesHessian: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort(); }
+    alignas(32) Vec3d  apos[atoms->natoms];
+    alignas(32) double Qs  [atoms->natoms];
+    fillTempArrays( atoms, apos, Qs );
+    const int n0 = atoms->n0;
+    for(int e=0; e<ad->nep; e++){
+        const int iE = ad->bs[e].y;
+        const int te = atoms->atypes[iE];
+        // opposing fragment: epair in fragment I (iE>=n0) sees fragment J (j in [0,n0)) and vice versa
+        int j0, nj;
+        if( iE>=n0 ){ j0=0;  nj=n0;               }
+        else        { j0=n0; nj=atoms->natoms-n0; }
+        evalEpairSiteForceHessian( apos[iE], typeREQs[te].array, Qs[iE], j0, nj, atoms->atypes, apos, Qs, ad->host, Fep[e], Hep[e] );
+    }
+}
+
+/// @brief Cholesky solve of symmetric 3x3 (H + lam*I) x = b. Returns false if not positive definite.
+/// Plain Cholesky without pivoting is stable for PD symmetric matrices.
+static inline bool chol3solve( const Mat3d& H, double lam, const Vec3d& b, Vec3d& x ){
+    const double a11 = H.xx+lam, a12 = H.xy, a13 = H.xz;
+    const double a22 = H.yy+lam, a23 = H.yz;
+    const double a33 = H.zz+lam;
+    if( a11<=0.0 ) return false;
+    const double l11 = sqrt(a11);
+    const double l21 = a12/l11, l31 = a13/l11;
+    const double d22 = a22 - l21*l21;
+    if( d22<=0.0 ) return false;
+    const double l22 = sqrt(d22);
+    const double l32 = (a23 - l31*l21)/l22;
+    const double d33 = a33 - l31*l31 - l32*l32;
+    if( d33<=0.0 ) return false;
+    const double l33 = sqrt(d33);
+    // forward substitution L y = b
+    const double y1 = b.x/l11;
+    const double y2 = (b.y - l21*y1)/l22;
+    const double y3 = (b.z - l31*y1 - l32*y2)/l33;
+    // back substitution Lᵀ x = y
+    x.z = y3/l33;
+    x.y = (y2 - l32*x.z)/l22;
+    x.x = (y1 - l21*x.y - l31*x.z)/l11;
+    return true;
+}
+
+/// @brief Minimize the site energy of one epair: g(δ) = E_inter(anchor+δ) + ½ δᵀ K δ.
+/// Damped Newton with shifted Cholesky, step cap, and energy-only backtracking.
+/// Independent per epair (no epair-epair coupling). Warm-starts from dpos[j] if present.
+/// @param pep0   rigid anchor position (host + dir*Lep)
+/// @param dir    anchor direction (defines stiffness frame)
+/// @param kk     (kpar,kperp) stiffness; must be positive (checked by caller)
+/// @param coefs  SR coefficients of the epair type
+/// @param delta  in/out displacement
+/// @param st     output stats: x=niter used, y=final residual |g|, z=min eigenvalue of unshifted total Hessian, w=max|step|
+/// @return status bitmask: 0=converged minimum, 1=iteration limit, 2=negative curvature at endpoint, 4=reverted to rigid (energy worse than δ=0)
+int relaxEpairSite( const Vec3d& pep0, const Vec3d& dir, Vec2d kk, const double* coefs, double Qep, int j0, int nj, const int* types, const Vec3d* apos, const double* Qs, const int* host, int niter, double dmax, double tolF, Vec3d& delta, double* st )const{
+    // stiffness matrix action: K δ = kperp δ + (kpar-kperp)(d·δ) d
+    auto applyK = [&]( const Vec3d& v, Vec3d& out ){
+        const double dp = v.dot(dir);
+        out.x = kk.y*v.x + (kk.x-kk.y)*dp*dir.x;
+        out.y = kk.y*v.y + (kk.x-kk.y)*dp*dir.y;
+        out.z = kk.y*v.z + (kk.x-kk.y)*dp*dir.z;
+    };
+    auto addKtoH = [&]( Mat3d& H ){
+        const double dk = kk.x - kk.y;
+        H.xx += kk.y + dk*dir.x*dir.x;  H.xy += dk*dir.x*dir.y;  H.xz += dk*dir.x*dir.z;
+        H.yx += dk*dir.y*dir.x;         H.yy += kk.y + dk*dir.y*dir.y;  H.yz += dk*dir.y*dir.z;
+        H.zx += dk*dir.z*dir.x;         H.zy += dk*dir.z*dir.y;         H.zz += kk.y + dk*dir.z*dir.z;
+    };
+    auto siteE = [&]( const Vec3d& dp )->double{
+        const Vec3d pep = pep0 + dp;
+        const double Ei = evalEpairSiteEnergy( pep, coefs, Qep, j0, nj, types, apos, Qs, host );
+        const double dpar = dp.dot(dir);
+        return Ei + 0.5*( kk.x*dpar*dpar + kk.y*(dp.norm2() - dpar*dpar) );
+    };
+    const double Erigid = siteE( Vec3d{0.0,0.0,0.0} );
+    double Ecur = siteE( delta );
+    int status = 0;
+    double res = 0.0, maxstep = 0.0;
+    int it = 0;
+    Mat3d Htot;
+    for( ; it<niter; it++ ){
+        const Vec3d pep = pep0 + delta;
+        Vec3d F; Mat3d Hint;
+        evalEpairSiteForceHessian( pep, coefs, Qep, j0, nj, types, apos, Qs, host, F, Hint );
+        // gradient of total objective: g = -F + K δ
+        Vec3d Kd; applyK( delta, Kd );
+        Vec3d g{ Kd.x - F.x, Kd.y - F.y, Kd.z - F.z };
+        res = g.norm();
+        if( res < tolF ) break;
+        // total Hessian: H = H_intra + K
+        Htot.set( Hint ); addKtoH( Htot );
+        // shifted Cholesky solve H p = g ; increase shift until PD
+        Vec3d p; double lam = 0.0; bool ok = chol3solve( Htot, 0.0, g, p );
+        if( !ok ){
+            lam = 1e-9;
+            for( int is=0; is<12; is++ ){
+                if( chol3solve( Htot, lam, g, p ) ){ ok=true; break; }
+                lam *= 10.0;
+            }
+        }
+        if( !ok ){ status |= 1; break; }  // cannot even shift to PD — give up on this epair
+        // Newton step with cap
+        double np = p.norm();
+        double scale = 1.0;
+        if( np>dmax ) scale = dmax/np;
+        // energy-only backtracking
+        double alpha = scale;
+        bool accepted = false;
+        for( int ib=0; ib<12; ib++ ){
+            const Vec3d trial{ delta.x - alpha*p.x, delta.y - alpha*p.y, delta.z - alpha*p.z };
+            const double Et = siteE( trial );
+            if( Et < Ecur ){
+                delta = trial; Ecur = Et;
+                maxstep = fmax( maxstep, alpha*np );
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if( !accepted ){ status |= 1; break; }  // line search failed — treat like iteration-limit failure
+    }
+    if( it>=niter ) status |= 1;
+    // minimum check: eigenvalues of the unshifted total Hessian at the endpoint
+    {
+        const Vec3d pep = pep0 + delta;
+        Vec3d F; Mat3d Hint;
+        evalEpairSiteForceHessian( pep, coefs, Qep, j0, nj, types, apos, Qs, host, F, Hint );
+        Mat3d Hf; Hf.set( Hint ); addKtoH( Hf );
+        Vec3d evs; Hf.eigenvals( evs );
+        st[2] = evs.x;  // sorted ascending
+        if( evs.x < 0.0 ) status |= 2;
+        st[1] = res;
+    }
+    // rigid reference: never accept a result worse than δ=0
+    if( Ecur > Erigid ){
+        delta.set(0.0,0.0,0.0);
+        status |= 4;
+    }
+    st[0] = it;
+    st[3] = maxstep;
+    return status;
+}
+
+/// @brief Relax all epairs of one sample in place (writes ad->dpos). Returns bitmask OR over epairs + stats aggregation.
+/// Stats output [4]: total iters, max residual, min curvature (lowest eigenvalue), max|δ|
+int relaxSampleEpairs( int isamp, int niter, double dmax, double tolF, double* stats )const{
+    Atoms* atoms = samples[isamp];
+    AddedData* ad = (AddedData*)atoms->userData;
+    if( !ad || ad->nep==0 ){ stats[0]=stats[1]=stats[2]=stats[3]=0.0; return 0; }
+    if( epairBasisType<=0 ){ printf("ERROR relaxSampleEpairs: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort(); }
+    if( !ad->dpos ){ ad->dpos = new Vec3d[ad->nep]; for(int e=0;e<ad->nep;e++) ad->dpos[e].set(0.0,0.0,0.0); }
+    alignas(32) Vec3d  apos[atoms->natoms];
+    alignas(32) double Qs  [atoms->natoms];
+    fillTempArrays( atoms, apos, Qs );   // positions with current dpos — only used for REAL atoms here; epair positions recomputed from anchors
+    const int n0 = atoms->n0;
+    int statusAll = 0;
+    double totiter = 0.0, maxres = 0.0, mincurv = 1e300, maxd = 0.0;
+    for(int e=0; e<ad->nep; e++){
+        const int iE = ad->bs[e].y;
+        const int te = atoms->atypes[iE];
+        const Vec2d kk = typeKep[te];
+        if( kk.x<=0.0 || kk.y<=0.0 ) continue;  // not flexible — stays rigid (defined semantics, see header)
+        // rigid anchor from UNSHIFTED positions: host real position + dir*lep (host atoms never move)
+        const int iX = ad->bs[e].x;
+        double lep = Lepairs;
+        if( bEpairDistByType ){ printf("ERROR relaxSampleEpairs: bEpairDistByType unsupported with relaxation (collides with SR coefficient c3)\n"); abort(); }
+        const Vec3d pep0 = atoms->apos[iX] + ad->dirs[e]*lep;
+        int j0, nj;
+        if( iE>=n0 ){ j0=0;  nj=n0;               }
+        else        { j0=n0; nj=atoms->natoms-n0; }
+        double st[4];
+        int st1 = relaxEpairSite( pep0, ad->dirs[e], kk, typeREQs[te].array, Qs[iE], j0, nj, atoms->atypes, apos, Qs, ad->host, niter, dmax, tolF, ad->dpos[e], st );
+        statusAll |= st1;
+        totiter += st[0];
+        if( st[1]>maxres ) maxres = st[1];
+        if( st[2]<mincurv ) mincurv = st[2];
+        const double dn = ad->dpos[e].norm();
+        if( dn>maxd ) maxd = dn;
+    }
+    stats[0]=totiter; stats[1]=maxres; stats[2]=mincurv; stats[3]=maxd;
+    return statusAll;
+}
+
+/// @brief Relax epairs for all samples (OpenMP over samples). Fills per-sample stats [nbatch*5]:
+/// iters, maxresidual, mincurvature, max|delta|, status. Returns number of samples with nonzero status.
+int relaxEpairs( int niter, double dmax, double tolF, double* stats5 ){
+    if( epairBasisType<=0 ){ printf("ERROR relaxEpairs: epairBasisType=%i not a linear basis (>0 required)\n", epairBasisType); abort(); }
+    const int nsamp = samples.size();
+    int nfail = 0;
+    #pragma omp parallel for reduction(+:nfail) schedule(dynamic)
+    for(int isamp=0; isamp<nsamp; isamp++){
+        double st4[4];
+        int status = relaxSampleEpairs( isamp, niter, dmax, tolF, st4 );
+        double* dst = stats5 + isamp*5;
+        dst[0]=st4[0]; dst[1]=st4[1]; dst[2]=st4[2]; dst[3]=st4[3]; dst[4]=(double)status;
+        if( status!=0 ) nfail++;
+    }
+    if(verbosity>0){
+        double maxd=0.0, maxres=0.0, mincurv=1e300, totit=0.0;
+        for(int isamp=0; isamp<nsamp; isamp++){
+            const double* s5 = stats5 + isamp*5;
+            totit += s5[0];
+            if( s5[1]>maxres ) maxres = s5[1];
+            if( s5[2]<mincurv ) mincurv = s5[2];
+            if( s5[3]>maxd   ) maxd   = s5[3];
+        }
+        printf("relaxEpairs(niter=%i,dmax=%g,tolF=%g): nfail=%i/%i maxres=%.3e mincurv=%.3e max|delta|=%.4f totiter=%.0f\n", niter, dmax, tolF, nfail, nsamp, maxres, mincurv, maxd, totit );
+    }
+    return nfail;
+}
+
+/// @brief Reset all epair displacements to rigid (frees dpos arrays).
+void clearEpairRelax(){
+    for( Atoms* atoms : samples ){
+        AddedData* ad = (AddedData*)atoms->userData;
+        if( ad && ad->dpos ){ delete [] ad->dpos; ad->dpos = 0; }
+    }
+}
+
 /// @brief Main energy+gradient evaluation for one sample — dispatches to the model selected by `imodel`.
 ///
 /// The `imodel` integer selects which pair-energy function evaluates cross-fragment interactions:
@@ -1483,9 +1803,10 @@ double evalSample( int isamp, const Atoms* atoms, double wi, Quat4d* fREQs ) con
 //             int ityp = atoms->atypes[i];
 //             printf( "evalSample() atom %3i  t: %3i %-8s   pos: %12.3e %12.3e %12.3e  Q:  %12.3e \n", i, ityp, params->atypes[ityp].name,  apos[i].x,apos[i].y,apos[i].z,Qs[i] );
 //         }
-//         printf( "evalSample() E=%12.3e imodel=%i samp=%i \n", E, imodel, isamp ); exit(0); 
+//         printf( "evalSample() E=%12.3e imodel=%i samp=%i \n", E, imodel, isamp ); exit(0);
 //     }
 // #endif
+    E += evalEpairElastic( atoms );  // 0 when rigid (dpos==null); symmetric with evalSampleBaseAtoms
     return E;
 }
 
@@ -2064,25 +2385,48 @@ static double evalExampleDerivs_LJQH2_corr( int i0, int ni, int j0, int nj, int*
 /// @param coefs linear: REQH.array[0..npow-1] = polynomial coefficients; nonlinear: coefs[0] = width w
 /// @param H amplitude (nonlinear only): typically REQi.w * REQj.w, clamped ≤ 0
 /// @param dEdcoef output: linear → dE/dc_p = φ_p; nonlinear → [0]=dE/dw, [3]=dE/dH
+/// @param dEdr   optional output (linear basis only): first radial derivative dE/dr — needed for epair forces
+/// @param d2Edr2 optional output (linear basis only): second radial derivative d²E/dr² — needed for the relaxation Hessian
 /// @return E_epair contribution to pair energy
-inline double getEpairSR( double r, const double* coefs, double H, double* dEdcoef )const{
+inline double getEpairSR( double r, const double* coefs, double H, double* dEdcoef, double* dEdr=0, double* d2Edr2=0 )const{
     if( epairBasisType > 0 ) {
         // --- Linear polynomial basis: shared iterative scheme ---
         const int npow = epairBasisPow;
         const double rc = linearEpairCutoff;
         const double u = r/rc;
-        if(u>=1.0){ for(int p=0;p<npow;p++) dEdcoef[p]=0.0; return 0.0; }
-        double f;
-        double fp;  // start at power 2
+        if(u>=1.0){ for(int p=0;p<npow;p++) dEdcoef[p]=0.0; if(dEdr)*dEdr=0.0; if(d2Edr2)*d2Edr2=0.0; return 0.0; }
+        double f, df, d2f;
+        double fp, dfp, d2fp;  // start at power 2 (power 1 for smoothstep)
+        const bool bD = dEdr!=0;
         switch(epairBasisType){
-            case 1:  f = 1.0 - u;               fp=f*f;   break;  // polyExp
-            case 2:  f = 1.0 - u*u;             fp=f*f;   break;  // polyGauss
-            case 3:  f = 1.0 - u*u*(3.0-2.0*u); fp=f;     break;  // smoothstep
-            default: { for(int p=0;p<npow;p++) dEdcoef[p]=0.0; return 0.0; }
+            case 1:  f = 1.0 - u;               fp=f*f;  df=-1.0/rc;                 d2f=0.0;                 break;  // polyExp
+            case 2:  f = 1.0 - u*u;             fp=f*f;  df=-2.0*u/rc;               d2f=-2.0/(rc*rc);       break;  // polyGauss
+            case 3:  f = 1.0 - u*u*(3.0-2.0*u); fp=f;    df=(-6.0*u+6.0*u*u)/rc;     d2f=(-6.0+12.0*u)/(rc*rc); break;  // smoothstep
+            default: { for(int p=0;p<npow;p++) dEdcoef[p]=0.0; if(dEdr)*dEdr=0.0; if(d2Edr2)*d2Edr2=0.0; return 0.0; }
         }
-        double E = 0.0;
-        if(epairPowScheme){  for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=fp; } } // f^(2^n)
-        else              {  for(int p=0; p<npow; p++){  dEdcoef[p]=fp; E+=coefs[p]*fp; fp*=f;  } } // f^n
+        if(epairBasisType==3){ dfp=df; d2fp=d2f; }else{ dfp=2.0*f*df; d2fp=2.0*df*df+2.0*f*d2f; }  // fp=f^1 (smoothstep) or f^2 — must key on type, not fp==f (coincides at f=1)
+        double E = 0.0, dE = 0.0, d2E = 0.0;
+        if(epairPowScheme){ // doubling: fp <- fp^2  => powers 2,4,8,16...
+            for(int p=0; p<npow; p++){
+                dEdcoef[p]=fp; E+=coefs[p]*fp;
+                if(bD){ dE+=coefs[p]*dfp; d2E+=coefs[p]*d2fp; }
+                double fp_=fp, dfp_=dfp;
+                d2fp = 2.0*(dfp_*dfp_ + fp_*d2fp);
+                dfp  = 2.0*fp_*dfp_;
+                fp   = fp_*fp_;
+            }
+        }else{              // sequential: fp <- fp*f => powers 2,3,4,5...
+            for(int p=0; p<npow; p++){
+                dEdcoef[p]=fp; E+=coefs[p]*fp;
+                if(bD){ dE+=coefs[p]*dfp; d2E+=coefs[p]*d2fp; }
+                double fp_=fp, dfp_=dfp, d2fp_=d2fp;
+                d2fp = d2fp_*f + 2.0*dfp_*df + fp_*d2f;
+                dfp  = dfp_*f + fp_*df;
+                fp   = fp_*f;
+            }
+        }
+        if(dEdr  )*dEdr   = dE;
+        if(d2Edr2)*d2Edr2 = d2E;
         return E;
     } else {
         // --- Nonlinear basis: width w = coefs[0], amplitude H ---
@@ -3279,9 +3623,11 @@ void updateAllEpairPositions( int i0, int i1 ){
             int iE = ad->bs[j].y;
             double lep = Lepairs;
             if(bEpairDistByType){ lep = typeREQs[atoms->atypes[iE]].w; }
-            dst[iE*3  ] = dst[iX*3  ] + ad->dirs[j].x * lep;
-            dst[iE*3+1] = dst[iX*3+1] + ad->dirs[j].y * lep;
-            dst[iE*3+2] = dst[iX*3+2] + ad->dirs[j].z * lep;
+            double dx=0.0, dy=0.0, dz=0.0;
+            if( ad->dpos ){ dx=ad->dpos[j].x; dy=ad->dpos[j].y; dz=ad->dpos[j].z; }  // flexible-epair displacement (must match fillTempArrays)
+            dst[iE*3  ] = dst[iX*3  ] + ad->dirs[j].x * lep + dx;
+            dst[iE*3+1] = dst[iX*3+1] + ad->dirs[j].y * lep + dy;
+            dst[iE*3+2] = dst[iX*3+2] + ad->dirs[j].z * lep + dz;
         }
     }
 }
